@@ -1,7 +1,20 @@
-import app from './app'
+import { createApp } from './app'
+import type { Env } from './config/env'
+import { parseEnv } from './config/env'
 
-const port = Number(process.env.PORT) || 3000
+// Fail fast: refuse to start with invalid configuration.
+const loadEnv = (): Env => {
+    try {
+        return parseEnv(process.env)
+    } catch (error) {
+        console.error(error instanceof Error ? error.message : error)
+        process.exit(1)
+    }
+}
 
-app.listen(port, () => {
-    console.log(`Server listening on port ${port}`)
+const env = loadEnv()
+const app = createApp({ corsOrigin: env.CORS_ORIGIN })
+
+app.listen(env.PORT, () => {
+    console.log(`Server listening on port ${env.PORT}`)
 })

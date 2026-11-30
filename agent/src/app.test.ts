@@ -1,0 +1,242 @@
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { after, before, describe, it } from 'node:test'
+import express from 'express'
+import type { Express } from 'express'
+import { z } from 'zod'
+import { createApp } from './app'
+import { errorHandler } from './core/errors/error-handler'
+import { MAX_MESSAGE_LENGTH } from './features/chat/chat.schema'
+
+const ALLOWED_ORIGIN = 'http://localhost:5173'
+const OTHER_ORIGIN = 'http://evil.example'
+
+// The agreed response contract, checked strictly: no missing or extra fields.
+const chatResponseSchema = z.strictObject({
+    message: z.strictObject({
+        id: z.uuid(),
+        role: z.literal('assistant'),
+        content: z.string(),
+        createdAt: z.iso.datetime(),
+    }),
+})
+
+// Starts the app on a random free port and returns its URL.
+const startServer = async (app: Express) => {
+    const server = app.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const address = server.address()
+    if (address === null || typeof address === 'string') {
+        throw new Error('Expected the server to listen on a TCP port')
+    }
+    const close = () => {
+        server.closeAllConnections()
+        server.close()
+    }
+    return { baseUrl: `http://127.0.0.1:${address.port}`, close }
+}
+
+describe('API', () => {
+    let baseUrl = ''
+    let close = () => {}
+
+    before(async () => {
+        ;({ baseUrl, close } = await startServer(createApp({ corsOrigin: ALLOWED_ORIGIN })))
+    })
+
+    after(() => close())
+
+    const postChat = (body: string, headers: Record<string, string> = {}) =>
+        fetch(`${baseUrl}/api/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...headers },
+            body,
+        })
+
+    // Sends a valid JSON body and returns the status and parsed response.
+    const sendMessage = async (payload: unknown) => {
+        const res = await postChat(JSON.stringify(payload))
+        const body: unknown = await res.json()
+        return { status: res.status, body }
+    }
+
+    describe('GET /health', () => {
+        it('still reports ok', async () => {
+            const res = await fetch(`${baseUrl}/health`)
+            assert.equal(res.status, 200)
+            assert.deepEqual(await res.json(), { status: 'ok' })
+        })
+    })
+
+    describe('POST /api/chat', () => {
+        it('returns a temporary assistant message matching the contract', async () => {
+            const { status, body } = await sendMessage({ message: 'Recommend an RPG game' })
+
+            assert.equal(status, 200)
+            const { message } = chatResponseSchema.parse(body)
+            assert.equal(message.content, 'Temporary response. You said: Recommend an RPG game')
+        })
+
+        it('trims surrounding whitespace from the message', async () => {
+            const { body } = await sendMessage({ message: '   hello   ' })
+            const { message } = chatResponseSchema.parse(body)
+            assert.equal(message.content, 'Temporary response. You said: hello')
+        })
+
+        it('accepts a message of exactly the maximum length', async () => {
+            const { status } = await sendMessage({ message: 'a'.repeat(MAX_MESSAGE_LENGTH) })
+            assert.equal(status, 200)
+        })
+
+        it('rejects a whitespace-only message', async () => {
+            const { status, body } = await sendMessage({ message: '   \n\t ' })
+            assert.equal(status, 400)
+            assert.deepEqual(body, {
+                error: {
+                    message: 'Invalid request body',
+                    details: [{ path: 'message', message: 'message must not be empty' }],
+                },
+            })
+        })
+
+        it('rejects a message over the maximum length', async () => {
+            const { status, body } = await sendMessage({
+                message: 'a'.repeat(MAX_MESSAGE_LENGTH + 1),
+            })
+            assert.equal(status, 400)
+            assert.deepEqual(body, {
+                error: {
+                    message: 'Invalid request body',
+                    details: [
+                        {
+                            path: 'message',
+                            message: `message must be at most ${MAX_MESSAGE_LENGTH} characters`,
+                        },
+                    ],
+                },
+            })
+        })
+
+        it('rejects a body without a message', async () => {
+            const { status, body } = await sendMessage({ text: 'hi' })
+            assert.equal(status, 400)
+            assert.deepEqual(body, {
+                error: {
+                    message: 'Invalid request body',
+                    details: [{ path: 'message', message: 'message is required' }],
+                },
+            })
+        })
+
+        it('rejects a non-string message', async () => {
+            const { status, body } = await sendMessage({ message: 42 })
+            assert.equal(status, 400)
+            assert.deepEqual(body, {
+                error: {
+                    message: 'Invalid request body',
+                    details: [{ path: 'message', message: 'message must be a string' }],
+                },
+            })
+        })
+
+        it('rejects a body that is not a JSON object', async () => {
+            const { status, body } = await sendMessage(['hi'])
+            assert.equal(status, 400)
+            assert.deepEqual(body, {
+                error: {
+                    message: 'Invalid request body',
+                    details: [{ path: '', message: 'Request body must be a JSON object' }],
+                },
+            })
+        })
+
+        it('rejects malformed JSON without leaking parser details', async () => {
+            const res = await postChat('{"message": "hi"')
+            assert.equal(res.status, 400)
+            assert.deepEqual(await res.json(), {
+                error: { message: 'Malformed JSON in request body' },
+            })
+        })
+
+        it('rejects a body larger than 32kb', async () => {
+            const res = await postChat(JSON.stringify({ message: 'a'.repeat(33 * 1024) }))
+            assert.equal(res.status, 413)
+            assert.deepEqual(await res.json(), { error: { message: 'Request body is too large' } })
+        })
+    })
+
+    describe('unknown routes', () => {
+        it('returns a JSON 404 for an unknown path', async () => {
+            const res = await fetch(`${baseUrl}/does-not-exist`)
+            assert.equal(res.status, 404)
+            assert.deepEqual(await res.json(), { error: { message: 'Route not found' } })
+        })
+
+        it('returns a JSON 404 for an unsupported method on a known path', async () => {
+            const res = await fetch(`${baseUrl}/api/chat`)
+            assert.equal(res.status, 404)
+            assert.deepEqual(await res.json(), { error: { message: 'Route not found' } })
+        })
+    })
+
+    describe('CORS', () => {
+        const preflight = (origin: string) =>
+            fetch(`${baseUrl}/api/chat`, {
+                method: 'OPTIONS',
+                headers: {
+                    Origin: origin,
+                    'Access-Control-Request-Method': 'POST',
+                    'Access-Control-Request-Headers': 'content-type',
+                },
+            })
+
+        it('allows the preflight from the configured origin', async () => {
+            const res = await preflight(ALLOWED_ORIGIN)
+            assert.equal(res.status, 204)
+            assert.equal(res.headers.get('access-control-allow-origin'), ALLOWED_ORIGIN)
+            assert.match(res.headers.get('access-control-allow-methods') ?? '', /POST/)
+            assert.match(res.headers.get('access-control-allow-headers') ?? '', /content-type/i)
+        })
+
+        it('does not allow the preflight from another origin', async () => {
+            const res = await preflight(OTHER_ORIGIN)
+            assert.equal(res.headers.get('access-control-allow-origin'), null)
+        })
+
+        it('allows the actual request from the configured origin', async () => {
+            const res = await postChat(JSON.stringify({ message: 'hi' }), {
+                Origin: ALLOWED_ORIGIN,
+            })
+            assert.equal(res.status, 200)
+            assert.equal(res.headers.get('access-control-allow-origin'), ALLOWED_ORIGIN)
+        })
+
+        it('does not allow the actual request from another origin', async () => {
+            const res = await postChat(JSON.stringify({ message: 'hi' }), { Origin: OTHER_ORIGIN })
+            assert.equal(res.headers.get('access-control-allow-origin'), null)
+        })
+    })
+})
+
+describe('errorHandler', () => {
+    it('hides unexpected errors behind a generic 500 and logs them', async (t) => {
+        const logged = t.mock.method(console, 'error', () => {})
+
+        // A throwaway app with a route that fails unexpectedly.
+        const app = express()
+        app.get('/boom', () => {
+            throw new Error('database password is hunter2')
+        })
+        app.use(errorHandler)
+        const { baseUrl, close } = await startServer(app)
+        t.after(close)
+
+        const res = await fetch(`${baseUrl}/boom`)
+        const text = await res.text()
+
+        assert.equal(res.status, 500)
+        assert.deepEqual(JSON.parse(text), { error: { message: 'Internal server error' } })
+        assert.doesNotMatch(text, /hunter2|at .*\.ts/)
+        assert.equal(logged.mock.callCount(), 1)
+    })
+})

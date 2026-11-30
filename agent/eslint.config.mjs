@@ -64,5 +64,22 @@ export default defineConfig([
         },
     },
 
+    {
+        // Test files only: node:test's describe/it return promises that the
+        // test runner awaits itself, so they are safe to leave un-awaited.
+        files: ['**/*.test.ts'],
+
+        rules: {
+            '@typescript-eslint/no-floating-promises': [
+                'error',
+                {
+                    allowForKnownSafeCalls: [
+                        { from: 'package', package: 'node:test', name: ['describe', 'it'] },
+                    ],
+                },
+            ],
+        },
+    },
+
     prettier,
 ])
