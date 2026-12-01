@@ -66,14 +66,15 @@ This diagram describes the target architecture, not the current implementation. 
 | Runtime and language | Node.js, TypeScript                                            |
 | HTTP API             | Express                                                        |
 | LLM                  | Anthropic Claude API, direct SDK/API integration               |
-| Runtime validation   | Zod (planned)                                                  |
+| Runtime validation   | Zod (environment configuration and request bodies)             |
+| CORS                 | `cors` middleware, origin from `CORS_ORIGIN`                   |
 | MCP                  | Official TypeScript MCP SDK (planned)                          |
 | Persistence          | PostgreSQL proposed; finalize when needed                      |
 | Vector storage       | pgvector proposed; finalize with RAG implementation            |
 | Embeddings           | Provider/model to be selected separately                       |
 | Game data            | Real external game API; provider not yet selected              |
 | Quality              | ESLint, type-aware linting, Prettier, TypeScript               |
-| Testing              | Unit and integration testing; runner to be selected            |
+| Testing              | Node's built-in `node:test`, run through `tsx`                 |
 | Infrastructure       | Docker and GitHub Actions planned; deployment target undecided |
 
 Do not assume the Claude Code subscription provides application API credits. Application credentials and billing are separate. Keep provider credentials exclusively on the backend.
@@ -82,24 +83,37 @@ Do not assume the Claude Code subscription provides application API credits. App
 
 ```text
 game-agent-backend/
-├── .claude/
-│   └── settings.local.json
+├── .githooks/
+│   └── pre-push                  # Runs lint and format checks before every push
 ├── .github/
 │   └── workflows/
 ├── agent/
 │   ├── src/
 │   │   ├── config/
+│   │   │   ├── env.ts            # Validates environment variables at startup
+│   │   │   └── env.test.ts
 │   │   ├── core/
+│   │   │   └── errors/
+│   │   │       └── error-handler.ts  # 404 handler and central error handler
 │   │   ├── features/
+│   │   │   └── chat/
+│   │   │       ├── chat.routes.ts      # POST /api/chat
+│   │   │       ├── chat.controller.ts  # Validates the request, sends the response
+│   │   │       ├── chat.service.ts     # Builds the (temporary) assistant reply
+│   │   │       ├── chat.schema.ts      # Zod request schema
+│   │   │       └── chat.types.ts       # Request and response types
 │   │   ├── integrations/
-│   │   ├── app.ts
-│   │   └── index.ts
+│   │   ├── app.ts                # createApp(): middleware, routes, error handling
+│   │   ├── app.test.ts           # HTTP tests for the API
+│   │   └── index.ts              # Loads config and starts the server
+│   ├── .env.example
 │   ├── .prettierignore
 │   ├── .prettierrc
 │   ├── eslint.config.mjs
 │   ├── package.json
 │   ├── package-lock.json
-│   └── tsconfig.json
+│   ├── tsconfig.json             # Used by type checking, linting and tests
+│   └── tsconfig.build.json       # Production build; excludes test files
 ├── docs/
 ├── infrastructure/
 ├── mcp-server/
@@ -107,7 +121,7 @@ game-agent-backend/
 └── README.md
 ```
 
-The Express application and `/health` route exist. `app.ts` configures the application; `index.ts` starts the server. Feature directories and the MCP server are currently placeholders. Do not treat planned modules as implemented.
+Implemented: validated environment configuration, CORS, centralized error handling, `GET /health` and `POST /api/chat` with a temporary echo reply. `app.ts` builds the application from explicit config; `index.ts` reads the environment and starts the server. `integrations/` and the MCP server are still placeholders. Do not treat planned modules as implemented.
 
 ### Target Agent modules
 
@@ -151,28 +165,86 @@ The LLM is a probabilistic component. Never assume that valid-looking model outp
 - Keep secrets out of logs, prompts, source control and frontend responses.
 - Use deterministic application logic for watchlist changes and ownership checks; never rely solely on model decisions.
 
+### Future considerations (documented, not implemented)
+
+**Validation failures are not all client errors.** The error handler currently maps every `ZodError` to `400`, which is correct only while the sole Zod validation in a request is the request body itself. Once Zod also validates LLM outputs, tool arguments and external API responses, a failure there is not the client's fault and must not become `400`. A model returning malformed output, or a game API returning an unexpected shape, is a server-side or upstream failure: handle it inside the agent (re-prompt, bounded retry, fallback) or report it as `500`/`502`. Validate those sources with `safeParse` and convert failures into explicit internal errors, keeping the `ZodError → 400` mapping limited to request validation.
+
+**Production logging needs redaction.** The error handler currently logs unexpected errors with `console.error(err)`, which prints the whole error object. Errors from HTTP clients and provider SDKs can include request headers, API keys, prompts and user messages. Before production, introduce structured logging with redaction of sensitive fields (for example `authorization`, `x-api-key`, cookies and provider credentials), and decide deliberately whether user message content may be logged at all.
+
 ## 8. Implementation roadmap
 
-| Phase | Deliverable                                                              | Status                                             |
-| ----- | ------------------------------------------------------------------------ | -------------------------------------------------- |
-| 1     | Express, TypeScript, linting, formatting, health endpoint                | Foundation reported in place; verification pending |
-| 2     | Environment validation, error handling, frontend/backend chat round trip | Next                                               |
-| 3     | Direct Claude API integration and basic conversation                     | Planned                                            |
-| 4     | Structured outputs, validation, error handling and bounded retries       | Planned                                            |
-| 5     | Manual tool calling with a small tool registry                           | Planned                                            |
-| 6     | Manual Agent Loop with termination and execution limits                  | Planned                                            |
-| 7     | Separate MCP server, discovery and real game data                        | Planned                                            |
-| 8     | Persistence, watchlist, conversation history and user memory             | Planned                                            |
-| 9     | One minimal RAG ingestion and retrieval flow                             | Planned                                            |
-| 10    | Personalized agent combining tools, memory and RAG                       | Planned                                            |
-| 11    | Testing, Docker, CI/CD and deployment hardening                          | Planned; test incrementally throughout             |
-| 12    | Compare/refactor using AI frameworks                                     | Later                                              |
+| Phase | Deliverable                                                              | Status                                       |
+| ----- | ------------------------------------------------------------------------ | -------------------------------------------- |
+| 1     | Express, TypeScript, linting, formatting, health endpoint                | Done                                         |
+| 2     | Environment validation, error handling, frontend/backend chat round trip | Backend done (2A); frontend integration next |
+| 3     | Direct Claude API integration and basic conversation                     | Planned                                      |
+| 4     | Structured outputs, validation, error handling and bounded retries       | Planned                                      |
+| 5     | Manual tool calling with a small tool registry                           | Planned                                      |
+| 6     | Manual Agent Loop with termination and execution limits                  | Planned                                      |
+| 7     | Separate MCP server, discovery and real game data                        | Planned                                      |
+| 8     | Persistence, watchlist, conversation history and user memory             | Planned                                      |
+| 9     | One minimal RAG ingestion and retrieval flow                             | Planned                                      |
+| 10    | Personalized agent combining tools, memory and RAG                       | Planned                                      |
+| 11    | Testing, Docker, CI/CD and deployment hardening                          | Planned; test incrementally throughout       |
+| 12    | Compare/refactor using AI frameworks                                     | Later                                        |
 
-The first milestone is `React → POST /api/chat → Express → JSON response → React`. A temporary response is acceptable for this integration test only. Replace it with real LLM and game data as the relevant modules are implemented.
+The first milestone is `React → POST /api/chat → Express → JSON response → React`. The backend half is in place with a temporary echo response, which is acceptable for this integration test only. Replace it with real LLM and game data as the relevant modules are implemented.
 
 ## 9. API and frontend coordination
 
-`GET /health` is the existing health endpoint. `POST /api/chat` is the proposed first chat endpoint. Start with ordinary JSON; introduce SSE streaming only after the basic flow works.
+### `GET /health`
+
+Returns `200` with `{ "status": "ok" }`.
+
+### `POST /api/chat`
+
+Request (JSON, at most 32kb):
+
+```json
+{ "message": "Recommend an RPG game" }
+```
+
+`message` is required. It must be a string, is trimmed, and must be 1–4000 characters after trimming.
+
+Response `200`:
+
+```json
+{
+  "message": {
+    "id": "4e30915d-918e-4922-a601-0c284d32da65",
+    "role": "assistant",
+    "content": "Temporary response. You said: Recommend an RPG game",
+    "createdAt": "2026-11-30T10:00:00.000Z"
+  }
+}
+```
+
+`id` is a UUID and `createdAt` is an ISO 8601 timestamp. The content is a temporary echo until the Claude integration.
+
+### Errors
+
+Every error uses the same shape. `details` appears only for validation errors. Internal error messages and stack traces are never sent to clients; unexpected errors are logged on the server and returned as a generic `500`.
+
+```json
+{
+  "error": {
+    "message": "Invalid request body",
+    "details": [{ "path": "message", "message": "message must not be empty" }]
+  }
+}
+```
+
+| Status      | When                                                                                                                   |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `400`       | Malformed JSON, or the body fails validation: not a JSON object, or `message` missing, not a string, empty or too long |
+| `404`       | Unknown route or unsupported method                                                                                    |
+| `413`       | Request body larger than 32kb                                                                                          |
+| other `4xx` | Other request-parsing failures (e.g. unsupported encoding); message `Invalid request`                                  |
+| `500`       | Unexpected server error (generic message only)                                                                         |
+
+CORS allows only the origin in `CORS_ORIGIN`, for `GET` and `POST`.
+
+The frontend still sends the earlier `{ messages }` shape to `/chat` and expects `{ reply }`; it must be updated to this contract before the round trip works. Start with ordinary JSON; introduce SSE streaming only after the basic flow works.
 
 The backend should eventually return validated, discriminated response blocks (for example, text and game lists) with stable identifiers and structured game metadata. The frontend renders these using known components, not arbitrary model-generated HTML or executable code.
 
@@ -180,13 +252,36 @@ Define request/response schemas jointly with the frontend before implementation.
 
 ## 10. Local development
 
+Requires Node.js 22 or later, which loads `.env` files natively (no `dotenv`).
+
 ```bash
 cd agent
 npm ci
-npm run
+cp .env.example .env
+npm run dev
 ```
 
-Use `npm run` to inspect available scripts. The intended quality commands are `npm run lint`, `npm run format:check` and `npm run typecheck`; confirm they exist in `package.json`. Use the existing development/start script and configured port. Add a documented `.env.example` when introducing environment variables, and never commit `.env` or local Claude settings containing private information.
+The API runs at <http://localhost:8000>. The server refuses to start, and lists the problems, if the environment is invalid.
+
+| Variable      | Required | Description                                                                      |
+| ------------- | -------- | -------------------------------------------------------------------------------- |
+| `PORT`        | No       | Port to listen on, 1–65535. Defaults to `8000`                                   |
+| `CORS_ORIGIN` | Yes      | Allowed frontend origin, e.g. `http://localhost:5173`. No path or trailing slash |
+
+| Command                | Description                         |
+| ---------------------- | ----------------------------------- |
+| `npm run dev`          | Start with reload on file changes   |
+| `npm run build`        | Compile to `dist/`, excluding tests |
+| `npm start`            | Run the compiled server             |
+| `npm test`             | Run the tests                       |
+| `npm run typecheck`    | Type-check, including tests         |
+| `npm run lint`         | Run ESLint                          |
+| `npm run format`       | Format files with Prettier          |
+| `npm run format:check` | Check formatting                    |
+
+The pre-push hook in `.githooks/` runs lint and the format check. Enable it once per clone with `git config core.hooksPath .githooks`.
+
+Never commit `.env` or local Claude settings containing private information. Document every new variable in `.env.example`.
 
 ## 11. Instructions for AI-assisted development
 
