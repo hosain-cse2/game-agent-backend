@@ -196,20 +196,20 @@ The LLM is a probabilistic component. Never assume that valid-looking model outp
 
 ## 8. Implementation roadmap
 
-| Phase | Deliverable                                                                     | Status                                                                    |
-| ----- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| 1     | Express, TypeScript, linting, formatting, health endpoint                       | Done                                                                      |
-| 2     | Environment validation, error handling, frontend/backend chat round trip        | Done (2A backend, 2B frontend)                                            |
-| 3     | Direct LLM integration (Gemini API behind `LlmProvider`) and basic conversation | Implemented and tested with mocks; manual end-to-end verification pending |
-| 4     | Structured outputs, validation, error handling and bounded retries              | Planned                                                                   |
-| 5     | Manual tool calling with a small tool registry                                  | Planned                                                                   |
-| 6     | Manual Agent Loop with termination and execution limits                         | Planned                                                                   |
-| 7     | Separate MCP server, discovery and real game data                               | Planned                                                                   |
-| 8     | Persistence, watchlist, conversation history and user memory                    | Planned                                                                   |
-| 9     | One minimal RAG ingestion and retrieval flow                                    | Planned                                                                   |
-| 10    | Personalized agent combining tools, memory and RAG                              | Planned                                                                   |
-| 11    | Testing, Docker, CI/CD and deployment hardening                                 | Planned; test incrementally throughout                                    |
-| 12    | Compare/refactor using AI frameworks                                            | Later                                                                     |
+| Phase | Deliverable                                                              | Status                                 |
+| ----- | ------------------------------------------------------------------------ | -------------------------------------- |
+| 1     | Express, TypeScript, linting, formatting, health endpoint                | Done                                   |
+| 2     | Environment validation, error handling, frontend/backend chat round trip | Done (2A backend, 2B frontend)         |
+| 3     | Direct single-turn LLM integration (Gemini API behind `LlmProvider`)     | Done                                   |
+| 4     | Structured outputs, validation, error handling and bounded retries       | Planned                                |
+| 5     | Manual tool calling with a small tool registry                           | Planned                                |
+| 6     | Manual Agent Loop with termination and execution limits                  | Planned                                |
+| 7     | Separate MCP server, discovery and real game data                        | Planned                                |
+| 8     | Persistence, watchlist, conversation history and user memory             | Planned                                |
+| 9     | One minimal RAG ingestion and retrieval flow                             | Planned                                |
+| 10    | Personalized agent combining tools, memory and RAG                       | Planned                                |
+| 11    | Testing, Docker, CI/CD and deployment hardening                          | Planned; test incrementally throughout |
+| 12    | Compare/refactor using AI frameworks                                     | Later                                  |
 
 The first milestone, `React → POST /api/chat → Express → JSON response → React`, is complete. Stage 3 replaces the temporary echo with Gemini-generated text without changing the API contract. Real game data arrives with the MCP server.
 

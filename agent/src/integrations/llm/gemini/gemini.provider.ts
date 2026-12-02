@@ -7,7 +7,7 @@ const GEMINI_API_URL = 'https://generativelanguage.googleapis.com/v1beta/models'
 
 // Below the frontend's 60s timeout, so the user gets our clean 504 message
 // instead of the browser giving up first.
-export const GEMINI_TIMEOUT_MS = 45_000
+const GEMINI_TIMEOUT_MS = 45_000
 
 export type GeminiProviderConfig = {
     apiKey: string
