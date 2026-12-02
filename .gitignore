@@ -1,3 +1,9 @@
 node_modules/
 dist/
 .env
+
+# macOS Finder metadata
+.DS_Store
+
+# Local learning experiments (kept out of the repo, lint and formatting)
+experiments/

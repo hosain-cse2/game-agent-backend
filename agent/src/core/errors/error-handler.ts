@@ -1,5 +1,6 @@
 import type { ErrorRequestHandler, RequestHandler } from 'express'
 import { ZodError } from 'zod'
+import { LlmError } from '../../integrations/llm/llm.errors'
 
 // Every error response has this shape, so the frontend handles errors one way.
 export type ErrorResponse = {
@@ -20,9 +21,39 @@ const getType = (err: unknown): string | undefined =>
         ? err.type
         : undefined
 
+// LLM failures are upstream (server-side) problems, never client errors.
+// The frontend shows these messages to users as they are.
+const toLlmResponse = (err: LlmError): { status: number; body: ErrorResponse } => {
+    if (err.kind === 'timeout') {
+        return {
+            status: 504,
+            body: {
+                error: { message: 'The assistant took too long to respond. Please try again.' },
+            },
+        }
+    }
+    if (err.retryable) {
+        return {
+            status: 503,
+            body: {
+                error: { message: 'The assistant is temporarily unavailable. Please try again.' },
+            },
+        }
+    }
+    return {
+        status: 502,
+        body: { error: { message: "The assistant couldn't generate a response." } },
+    }
+}
+
 const toResponse = (err: unknown): { status: number; body: ErrorResponse } => {
-    // Assumes every ZodError comes from request validation. That stops being
-    // true once LLM output, tool arguments or external APIs are validated:
+    if (err instanceof LlmError) {
+        return toLlmResponse(err)
+    }
+
+    // Every ZodError reaching this point must come from request validation.
+    // Code validating LLM output, tool arguments or external APIs must use
+    // safeParse and throw its own error type (as the Gemini provider does):
     // see README "Future considerations".
     if (err instanceof ZodError) {
         const details = err.issues.map((issue) => ({
@@ -65,9 +96,13 @@ export const errorHandler: ErrorRequestHandler = (err: unknown, _req, res, next)
 
     const { status, body } = toResponse(err)
 
-    // Log unexpected failures on the server; the client only sees a generic message.
-    // Not redacted yet: see README "Future considerations" before production.
-    if (status >= 500) {
+    // Log server-side failures; the client only sees a generic message.
+    if (err instanceof LlmError) {
+        // Sanitized diagnostics only: no prompts, keys or provider responses.
+        const { kind, status: upstreamStatus, retryable, reason } = err
+        console.error('LLM request failed', { kind, upstreamStatus, retryable, reason })
+    } else if (status >= 500) {
+        // Not redacted yet: see README "Future considerations" before production.
         console.error(err)
     }
 

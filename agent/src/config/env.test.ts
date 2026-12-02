@@ -3,32 +3,39 @@ import { describe, it } from 'node:test'
 import { parseEnv } from './env'
 
 const ORIGIN = 'http://localhost:5173'
+const API_KEY = 'test-api-key-do-not-leak'
+const MODEL = 'gemini-3.5-flash-lite'
+
+// The minimum valid environment; tests override one variable at a time.
+const VALID = { CORS_ORIGIN: ORIGIN, GEMINI_API_KEY: API_KEY, GEMINI_MODEL: MODEL }
 
 describe('parseEnv', () => {
     it('parses valid values and coerces PORT to a number', () => {
-        assert.deepEqual(parseEnv({ PORT: '8080', CORS_ORIGIN: ORIGIN }), {
+        assert.deepEqual(parseEnv({ ...VALID, PORT: '8080' }), {
             PORT: 8080,
             CORS_ORIGIN: ORIGIN,
+            GEMINI_API_KEY: API_KEY,
+            GEMINI_MODEL: MODEL,
         })
     })
 
     it('defaults PORT to 8000', () => {
-        assert.equal(parseEnv({ CORS_ORIGIN: ORIGIN }).PORT, 8000)
+        assert.equal(parseEnv(VALID).PORT, 8000)
     })
 
     it('accepts an https origin', () => {
         const origin = 'https://app.example.com'
-        assert.equal(parseEnv({ CORS_ORIGIN: origin }).CORS_ORIGIN, origin)
+        assert.equal(parseEnv({ ...VALID, CORS_ORIGIN: origin }).CORS_ORIGIN, origin)
     })
 
     for (const port of ['0', '65536', '-1', '80.5', 'abc', '']) {
         it(`rejects PORT=${JSON.stringify(port)}`, () => {
-            assert.throws(() => parseEnv({ PORT: port, CORS_ORIGIN: ORIGIN }), /PORT/)
+            assert.throws(() => parseEnv({ ...VALID, PORT: port }), /PORT/)
         })
     }
 
     it('requires CORS_ORIGIN', () => {
-        assert.throws(() => parseEnv({}), /CORS_ORIGIN/)
+        assert.throws(() => parseEnv({ ...VALID, CORS_ORIGIN: undefined }), /CORS_ORIGIN/)
     })
 
     for (const origin of [
@@ -40,7 +47,54 @@ describe('parseEnv', () => {
         'http://localhost:5173#top',
     ]) {
         it(`rejects CORS_ORIGIN=${origin}`, () => {
-            assert.throws(() => parseEnv({ CORS_ORIGIN: origin }), /CORS_ORIGIN/)
+            assert.throws(() => parseEnv({ ...VALID, CORS_ORIGIN: origin }), /CORS_ORIGIN/)
         })
     }
+
+    describe('Gemini settings', () => {
+        it('requires GEMINI_API_KEY', () => {
+            assert.throws(() => parseEnv({ ...VALID, GEMINI_API_KEY: undefined }), /GEMINI_API_KEY/)
+        })
+
+        for (const key of ['', '   ']) {
+            it(`rejects GEMINI_API_KEY=${JSON.stringify(key)}`, () => {
+                assert.throws(() => parseEnv({ ...VALID, GEMINI_API_KEY: key }), /GEMINI_API_KEY/)
+            })
+        }
+
+        it('trims whitespace around GEMINI_API_KEY', () => {
+            assert.equal(
+                parseEnv({ ...VALID, GEMINI_API_KEY: `  ${API_KEY} ` }).GEMINI_API_KEY,
+                API_KEY,
+            )
+        })
+
+        it('requires GEMINI_MODEL', () => {
+            assert.throws(() => parseEnv({ ...VALID, GEMINI_MODEL: undefined }), /GEMINI_MODEL/)
+        })
+
+        for (const model of [
+            '',
+            'models/gemini-3.5-flash-lite',
+            '../secret',
+            'gemini flash',
+            'a?b',
+        ]) {
+            it(`rejects GEMINI_MODEL=${JSON.stringify(model)}`, () => {
+                assert.throws(() => parseEnv({ ...VALID, GEMINI_MODEL: model }), /GEMINI_MODEL/)
+            })
+        }
+
+        it('never includes the API key value in a validation error', () => {
+            // The key is valid here; PORT and GEMINI_MODEL are not.
+            assert.throws(
+                () => parseEnv({ ...VALID, PORT: 'abc', GEMINI_MODEL: 'bad model' }),
+                (error: unknown) => {
+                    assert.ok(error instanceof Error)
+                    assert.doesNotMatch(error.message, new RegExp(API_KEY))
+                    return true
+                },
+            )
+        })
+    })
 })

@@ -1,15 +1,31 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { after, before, describe, it } from 'node:test'
+import { after, before, beforeEach, describe, it } from 'node:test'
 import express from 'express'
 import type { Express } from 'express'
 import { z } from 'zod'
 import { createApp } from './app'
 import { errorHandler } from './core/errors/error-handler'
 import { MAX_MESSAGE_LENGTH } from './features/chat/chat.schema'
+import { LlmError } from './integrations/llm/llm.errors'
+import type { LlmProvider, LlmRequest, LlmResponse } from './integrations/llm/llm.types'
 
 const ALLOWED_ORIGIN = 'http://localhost:5173'
 const OTHER_ORIGIN = 'http://evil.example'
+
+// A fake LLM provider: answers with `nextResult` and records every request.
+// The tests never call a real LLM.
+const FAKE_RESPONSE: LlmResponse = { text: 'Try Hades.', model: 'fake-model' }
+let nextResult: LlmResponse | Error = FAKE_RESPONSE
+const llmRequests: LlmRequest[] = []
+const fakeLlmProvider: LlmProvider = {
+    generate: (request) => {
+        llmRequests.push(request)
+        return nextResult instanceof Error
+            ? Promise.reject(nextResult)
+            : Promise.resolve(nextResult)
+    },
+}
 
 // The agreed response contract, checked strictly: no missing or extra fields.
 const chatResponseSchema = z.strictObject({
@@ -41,10 +57,16 @@ describe('API', () => {
     let close = () => {}
 
     before(async () => {
-        ;({ baseUrl, close } = await startServer(createApp({ corsOrigin: ALLOWED_ORIGIN })))
+        const app = createApp({ corsOrigin: ALLOWED_ORIGIN, llmProvider: fakeLlmProvider })
+        ;({ baseUrl, close } = await startServer(app))
     })
 
     after(() => close())
+
+    beforeEach(() => {
+        nextResult = FAKE_RESPONSE
+        llmRequests.length = 0
+    })
 
     const postChat = (body: string, headers: Record<string, string> = {}) =>
         fetch(`${baseUrl}/api/chat`, {
@@ -69,18 +91,36 @@ describe('API', () => {
     })
 
     describe('POST /api/chat', () => {
-        it('returns a temporary assistant message matching the contract', async () => {
+        it('returns the generated assistant message matching the contract', async () => {
             const { status, body } = await sendMessage({ message: 'Recommend an RPG game' })
 
             assert.equal(status, 200)
             const { message } = chatResponseSchema.parse(body)
-            assert.equal(message.content, 'Temporary response. You said: Recommend an RPG game')
+            assert.equal(message.content, 'Try Hades.')
         })
 
-        it('trims surrounding whitespace from the message', async () => {
-            const { body } = await sendMessage({ message: '   hello   ' })
-            const { message } = chatResponseSchema.parse(body)
-            assert.equal(message.content, 'Temporary response. You said: hello')
+        it('sends the trimmed message to the LLM provider', async () => {
+            await sendMessage({ message: '   hello   ' })
+            assert.equal(llmRequests.length, 1)
+            assert.deepEqual(llmRequests[0].messages, [{ role: 'user', content: 'hello' }])
+        })
+
+        it('never calls the LLM provider for invalid requests', async () => {
+            const invalidBodies = [
+                JSON.stringify({ message: '   ' }),
+                JSON.stringify({}),
+                JSON.stringify({ message: 42 }),
+                JSON.stringify(['hi']),
+                JSON.stringify({ message: 'a'.repeat(MAX_MESSAGE_LENGTH + 1) }),
+                JSON.stringify({ message: 'a'.repeat(33 * 1024) }),
+                '{"message": "hi"',
+            ]
+            for (const body of invalidBodies) {
+                const res = await postChat(body)
+                assert.ok(res.status >= 400 && res.status < 500, `expected 4xx, got ${res.status}`)
+                await res.body?.cancel()
+            }
+            assert.equal(llmRequests.length, 0)
         })
 
         it('accepts a message of exactly the maximum length', async () => {
@@ -214,6 +254,89 @@ describe('API', () => {
         it('does not allow the actual request from another origin', async () => {
             const res = await postChat(JSON.stringify({ message: 'hi' }), { Origin: OTHER_ORIGIN })
             assert.equal(res.headers.get('access-control-allow-origin'), null)
+        })
+    })
+
+    describe('LLM failures', () => {
+        const TIMEOUT = 'The assistant took too long to respond. Please try again.'
+        const UNAVAILABLE = 'The assistant is temporarily unavailable. Please try again.'
+        const FAILED = "The assistant couldn't generate a response."
+
+        const cases = [
+            {
+                error: new LlmError({ kind: 'timeout', retryable: true }),
+                status: 504,
+                message: TIMEOUT,
+            },
+            {
+                error: new LlmError({ kind: 'network', retryable: true }),
+                status: 503,
+                message: UNAVAILABLE,
+            },
+            {
+                error: new LlmError({ kind: 'http', retryable: true, status: 429 }),
+                status: 503,
+                message: UNAVAILABLE,
+            },
+            {
+                error: new LlmError({ kind: 'http', retryable: false, status: 401 }),
+                status: 502,
+                message: FAILED,
+            },
+            {
+                error: new LlmError({ kind: 'invalid_response', retryable: false }),
+                status: 502,
+                message: FAILED,
+            },
+            {
+                error: new LlmError({ kind: 'incomplete', retryable: false, reason: 'MAX_TOKENS' }),
+                status: 502,
+                message: FAILED,
+            },
+            {
+                error: new LlmError({ kind: 'empty', retryable: false }),
+                status: 502,
+                message: FAILED,
+            },
+        ]
+
+        for (const { error, status, message } of cases) {
+            it(`maps "${error.message}" to ${status} with a safe message`, async (t) => {
+                const logged = t.mock.method(console, 'error', () => {})
+                nextResult = error
+
+                const res = await postChat(JSON.stringify({ message: 'hi' }))
+                const text = await res.text()
+
+                assert.equal(res.status, status)
+                assert.deepEqual(JSON.parse(text), { error: { message } })
+                // No internal diagnostics in the client response.
+                assert.doesNotMatch(text, /LLM request failed|HTTP \d|MAX_TOKENS|retryable|kind/)
+
+                // The server log gets sanitized diagnostics only.
+                assert.equal(logged.mock.callCount(), 1)
+                assert.deepEqual(logged.mock.calls[0].arguments, [
+                    'LLM request failed',
+                    {
+                        kind: error.kind,
+                        upstreamStatus: error.status,
+                        retryable: error.retryable,
+                        reason: error.reason,
+                    },
+                ])
+            })
+        }
+
+        it('keeps CORS headers on LLM error responses so the browser can read them', async (t) => {
+            t.mock.method(console, 'error', () => {})
+            nextResult = new LlmError({ kind: 'timeout', retryable: true })
+
+            const res = await postChat(JSON.stringify({ message: 'hi' }), {
+                Origin: ALLOWED_ORIGIN,
+            })
+            assert.equal(res.status, 504)
+            assert.equal(res.headers.get('access-control-allow-origin'), ALLOWED_ORIGIN)
+            await res.body?.cancel()
         })
     })
 })

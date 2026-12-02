@@ -1,16 +1,18 @@
 import cors from 'cors'
-import express from 'express'
 import type { Express } from 'express'
+import express from 'express'
 import { errorHandler, notFoundHandler } from './core/errors/error-handler'
-import { chatRouter } from './features/chat/chat.routes'
+import { createChatRouter } from './features/chat/chat.routes'
+import type { LlmProvider } from './integrations/llm/llm.types'
 
 type AppConfig = {
     corsOrigin: string
+    llmProvider: LlmProvider
 }
 
-// Builds the app from explicit config instead of reading process.env,
-// so tests can create an app with any settings.
-export const createApp = ({ corsOrigin }: AppConfig): Express => {
+// Builds the app from explicit config and dependencies instead of reading
+// process.env or creating them itself, so tests can pass fakes.
+export const createApp = ({ corsOrigin, llmProvider }: AppConfig): Express => {
     const app = express()
 
     // A list (not a bare string) makes cors send Access-Control-Allow-Origin
@@ -22,7 +24,7 @@ export const createApp = ({ corsOrigin }: AppConfig): Express => {
         res.json({ status: 'ok' })
     })
 
-    app.use('/api/chat', chatRouter)
+    app.use('/api/chat', createChatRouter(llmProvider))
 
     // Order matters: these run only if no route above handled the request.
     app.use(notFoundHandler)

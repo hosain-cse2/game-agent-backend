@@ -14,6 +14,17 @@ const envSchema = z.object({
     // Environment variables are always strings, so coerce "8000" to 8000.
     PORT: z.coerce.number().int().min(1).max(65535).default(8000),
     CORS_ORIGIN: originSchema,
+
+    // Secret. Error messages below never include the value itself.
+    GEMINI_API_KEY: z.string('Required').trim().min(1, 'Required'),
+
+    // Inserted into the request URL path, so only model-ID characters are allowed.
+    GEMINI_MODEL: z
+        .string('Required')
+        .regex(
+            /^[A-Za-z0-9._-]+$/,
+            'Must be a Gemini model ID like gemini-3.5-flash-lite: letters, digits, ".", "_" and "-" only',
+        ),
 })
 
 export type Env = z.infer<typeof envSchema>

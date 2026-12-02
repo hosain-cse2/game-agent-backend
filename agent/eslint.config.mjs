@@ -5,7 +5,8 @@ import globals from 'globals'
 import tseslint from 'typescript-eslint'
 
 export default defineConfig([
-    globalIgnores(['dist', 'coverage', 'node_modules']),
+    // experiments/ holds local learning scripts outside tsconfig.json.
+    globalIgnores(['dist', 'coverage', 'node_modules', 'experiments']),
 
     {
         files: ['**/*.js'],
