@@ -1,7 +1,10 @@
 import { Router } from 'express'
-import { postChat } from './chat.controller'
+import type { LlmProvider } from '../../integrations/llm/llm.types'
+import { createPostChat } from './chat.controller'
 
 // Mounted at /api/chat in app.ts.
-export const chatRouter = Router()
-
-chatRouter.post('/', postChat)
+export const createChatRouter = (llm: LlmProvider): Router => {
+    const router = Router()
+    router.post('/', createPostChat(llm))
+    return router
+}

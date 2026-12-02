@@ -44,7 +44,7 @@ flowchart TD
     UI[React frontend] -->|HTTP JSON; streaming later| API[Express API]
     API --> CHAT[Chat service]
     CHAT --> AGENT[Agent orchestration]
-    AGENT <-->|Messages and tool requests| LLM[Claude API]
+    AGENT <-->|Messages and tool requests| LLM[LlmProvider → Gemini API]
     AGENT --> VALID[Validation and execution policy]
     VALID --> TOOLS[Tool registry / MCP client]
     TOOLS <-->|MCP| MCP[Game MCP server]
@@ -61,23 +61,23 @@ This diagram describes the target architecture, not the current implementation. 
 
 ## 5. Technology stack
 
-| Area                 | Choice / direction                                             |
-| -------------------- | -------------------------------------------------------------- |
-| Runtime and language | Node.js, TypeScript                                            |
-| HTTP API             | Express                                                        |
-| LLM                  | Anthropic Claude API, direct SDK/API integration               |
-| Runtime validation   | Zod (environment configuration and request bodies)             |
-| CORS                 | `cors` middleware, origin from `CORS_ORIGIN`                   |
-| MCP                  | Official TypeScript MCP SDK (planned)                          |
-| Persistence          | PostgreSQL proposed; finalize when needed                      |
-| Vector storage       | pgvector proposed; finalize with RAG implementation            |
-| Embeddings           | Provider/model to be selected separately                       |
-| Game data            | Real external game API; provider not yet selected              |
-| Quality              | ESLint, type-aware linting, Prettier, TypeScript               |
-| Testing              | Node's built-in `node:test`, run through `tsx`                 |
-| Infrastructure       | Docker and GitHub Actions planned; deployment target undecided |
+| Area                 | Choice / direction                                                                                              |
+| -------------------- | --------------------------------------------------------------------------------------------------------------- |
+| Runtime and language | Node.js, TypeScript                                                                                             |
+| HTTP API             | Express                                                                                                         |
+| LLM                  | Google Gemini API (`generateContent`) via native `fetch`, behind a provider-independent `LlmProvider` interface |
+| Runtime validation   | Zod (environment configuration, request bodies and Gemini responses)                                            |
+| CORS                 | `cors` middleware, origin from `CORS_ORIGIN`                                                                    |
+| MCP                  | Official TypeScript MCP SDK (planned)                                                                           |
+| Persistence          | PostgreSQL proposed; finalize when needed                                                                       |
+| Vector storage       | pgvector proposed; finalize with RAG implementation                                                             |
+| Embeddings           | Provider/model to be selected separately                                                                        |
+| Game data            | Real external game API; provider not yet selected                                                               |
+| Quality              | ESLint, type-aware linting, Prettier, TypeScript                                                                |
+| Testing              | Node's built-in `node:test`, run through `tsx`                                                                  |
+| Infrastructure       | Docker and GitHub Actions planned; deployment target undecided                                                  |
 
-Do not assume the Claude Code subscription provides application API credits. Application credentials and billing are separate. Keep provider credentials exclusively on the backend.
+Gemini is the current provider, not a permanent choice: features depend only on `LlmProvider`, so another provider can replace it by implementing that interface and changing one line in `index.ts`. Do not assume an AI coding-assistant subscription provides application API credits; application credentials and billing are separate. Keep provider credentials exclusively on the backend.
 
 ## 6. Current repository structure
 
@@ -97,15 +97,24 @@ game-agent-backend/
 │   │   │       └── error-handler.ts  # 404 handler and central error handler
 │   │   ├── features/
 │   │   │   └── chat/
-│   │   │       ├── chat.routes.ts      # POST /api/chat
-│   │   │       ├── chat.controller.ts  # Validates the request, sends the response
-│   │   │       ├── chat.service.ts     # Builds the (temporary) assistant reply
+│   │   │       ├── chat.routes.ts      # createChatRouter(llm): POST /api/chat
+│   │   │       ├── chat.controller.ts  # createPostChat(llm): validates, replies
+│   │   │       ├── chat.service.ts     # generateReply(llm, message): calls the LLM
+│   │   │       ├── chat.service.test.ts
 │   │   │       ├── chat.schema.ts      # Zod request schema
 │   │   │       └── chat.types.ts       # Request and response types
 │   │   ├── integrations/
-│   │   ├── app.ts                # createApp(): middleware, routes, error handling
+│   │   │   └── llm/
+│   │   │       ├── llm.types.ts        # Provider-independent contracts (LlmProvider, ...)
+│   │   │       ├── llm.errors.ts       # LlmError: sanitized, classified LLM failures
+│   │   │       └── gemini/
+│   │   │           ├── gemini.provider.ts       # createGeminiProvider(): LlmProvider
+│   │   │           ├── gemini.provider.test.ts
+│   │   │           └── gemini.schema.ts         # Gemini request types, Zod response schema
+│   │   ├── app.ts                # createApp(config): middleware, routes, error handling
 │   │   ├── app.test.ts           # HTTP tests for the API
-│   │   └── index.ts              # Loads config and starts the server
+│   │   └── index.ts              # Composition root: config, provider, server
+│   ├── experiments/              # Local learning scripts; ignored by Git, ESLint and Prettier
 │   ├── .env.example
 │   ├── .prettierignore
 │   ├── .prettierrc
@@ -121,7 +130,21 @@ game-agent-backend/
 └── README.md
 ```
 
-Implemented: validated environment configuration, CORS, centralized error handling, `GET /health` and `POST /api/chat` with a temporary echo reply. `app.ts` builds the application from explicit config; `index.ts` reads the environment and starts the server. `integrations/` and the MCP server are still placeholders. Do not treat planned modules as implemented.
+Implemented: validated environment configuration, CORS, centralized error handling, `GET /health` and `POST /api/chat` answered by the Gemini API through the `LlmProvider` abstraction. The MCP server and all other target modules below are still placeholders. Do not treat planned modules as implemented.
+
+### LLM integration
+
+```text
+index.ts → createApp() → createChatRouter() → createPostChat() → generateReply() → LlmProvider
+                                                                                       ▲
+                                                     createGeminiProvider() ───────────┘ (injected in index.ts)
+```
+
+- **Functional-first architecture.** Components are created by factory functions, and dependencies are passed in manually (no DI framework) and kept in closures. Classes are used only where they add something, such as `LlmError` for `instanceof` checks.
+- **Dependency inversion.** `features/chat` depends on the `LlmProvider` type only. `index.ts` is the composition root and the only file that knows Gemini is in use. Tests pass a fake provider.
+- **Current behavior.** One request per user message: a fixed GameAgent system prompt, only the current message (no history), `temperature: 1`, `maxOutputTokens: 1024`, a 45-second timeout covering the whole exchange, no retries and no streaming.
+- **Gemini responses are untrusted.** The provider checks the HTTP status, then validates the body with Zod (`safeParse`), takes the first candidate, requires `finishReason: STOP`, removes thought parts and rejects empty text. Token usage is mapped to `LlmUsage`; `modelVersion` falls back to the configured model.
+- **Failures** become an `LlmError` carrying only sanitized diagnostics (kind, upstream status, retryable flag, provider reason code). Raw provider messages and response bodies are never stored, logged or returned.
 
 ### Target Agent modules
 
@@ -167,28 +190,28 @@ The LLM is a probabilistic component. Never assume that valid-looking model outp
 
 ### Future considerations (documented, not implemented)
 
-**Validation failures are not all client errors.** The error handler currently maps every `ZodError` to `400`, which is correct only while the sole Zod validation in a request is the request body itself. Once Zod also validates LLM outputs, tool arguments and external API responses, a failure there is not the client's fault and must not become `400`. A model returning malformed output, or a game API returning an unexpected shape, is a server-side or upstream failure: handle it inside the agent (re-prompt, bounded retry, fallback) or report it as `500`/`502`. Validate those sources with `safeParse` and convert failures into explicit internal errors, keeping the `ZodError → 400` mapping limited to request validation.
+**Validation failures are not all client errors.** The error handler maps every `ZodError` to `400`, which is correct only for request validation. A failure validating LLM output, tool arguments or external API responses is not the client's fault and must not become `400`: handle it inside the agent (re-prompt, bounded retry, fallback) or report it as a server-side or upstream error. The Gemini provider already follows this rule: it validates with `safeParse` and throws `LlmError`, which maps to `502`/`503`/`504`. Apply the same rule to tool arguments and game APIs when they are introduced.
 
-**Production logging needs redaction.** The error handler currently logs unexpected errors with `console.error(err)`, which prints the whole error object. Errors from HTTP clients and provider SDKs can include request headers, API keys, prompts and user messages. Before production, introduce structured logging with redaction of sensitive fields (for example `authorization`, `x-api-key`, cookies and provider credentials), and decide deliberately whether user message content may be logged at all.
+**Production logging needs redaction.** `LlmError` failures are logged as sanitized diagnostics only. Other unexpected errors are still logged with `console.error(err)`, which prints the whole error object; errors from HTTP clients and provider SDKs can include request headers, API keys, prompts and user messages. Before production, introduce structured logging with redaction of sensitive fields (for example `authorization`, `x-api-key`, cookies and provider credentials), and decide deliberately whether user message content may be logged at all.
 
 ## 8. Implementation roadmap
 
-| Phase | Deliverable                                                              | Status                                       |
-| ----- | ------------------------------------------------------------------------ | -------------------------------------------- |
-| 1     | Express, TypeScript, linting, formatting, health endpoint                | Done                                         |
-| 2     | Environment validation, error handling, frontend/backend chat round trip | Backend done (2A); frontend integration next |
-| 3     | Direct Claude API integration and basic conversation                     | Planned                                      |
-| 4     | Structured outputs, validation, error handling and bounded retries       | Planned                                      |
-| 5     | Manual tool calling with a small tool registry                           | Planned                                      |
-| 6     | Manual Agent Loop with termination and execution limits                  | Planned                                      |
-| 7     | Separate MCP server, discovery and real game data                        | Planned                                      |
-| 8     | Persistence, watchlist, conversation history and user memory             | Planned                                      |
-| 9     | One minimal RAG ingestion and retrieval flow                             | Planned                                      |
-| 10    | Personalized agent combining tools, memory and RAG                       | Planned                                      |
-| 11    | Testing, Docker, CI/CD and deployment hardening                          | Planned; test incrementally throughout       |
-| 12    | Compare/refactor using AI frameworks                                     | Later                                        |
+| Phase | Deliverable                                                              | Status                                 |
+| ----- | ------------------------------------------------------------------------ | -------------------------------------- |
+| 1     | Express, TypeScript, linting, formatting, health endpoint                | Done                                   |
+| 2     | Environment validation, error handling, frontend/backend chat round trip | Done (2A backend, 2B frontend)         |
+| 3     | Direct single-turn LLM integration (Gemini API behind `LlmProvider`)     | Done                                   |
+| 4     | Structured outputs, validation, error handling and bounded retries       | Planned                                |
+| 5     | Manual tool calling with a small tool registry                           | Planned                                |
+| 6     | Manual Agent Loop with termination and execution limits                  | Planned                                |
+| 7     | Separate MCP server, discovery and real game data                        | Planned                                |
+| 8     | Persistence, watchlist, conversation history and user memory             | Planned                                |
+| 9     | One minimal RAG ingestion and retrieval flow                             | Planned                                |
+| 10    | Personalized agent combining tools, memory and RAG                       | Planned                                |
+| 11    | Testing, Docker, CI/CD and deployment hardening                          | Planned; test incrementally throughout |
+| 12    | Compare/refactor using AI frameworks                                     | Later                                  |
 
-The first milestone is `React → POST /api/chat → Express → JSON response → React`. The backend half is in place with a temporary echo response, which is acceptable for this integration test only. Replace it with real LLM and game data as the relevant modules are implemented.
+The first milestone, `React → POST /api/chat → Express → JSON response → React`, is complete. Stage 3 replaces the temporary echo with Gemini-generated text without changing the API contract. Real game data arrives with the MCP server.
 
 ## 9. API and frontend coordination
 
@@ -213,17 +236,17 @@ Response `200`:
   "message": {
     "id": "4e30915d-918e-4922-a601-0c284d32da65",
     "role": "assistant",
-    "content": "Temporary response. You said: Recommend an RPG game",
+    "content": "Try Divinity: Original Sin 2 for deep tactical combat, The Witcher 3 for story, or Baldur's Gate 3 for choice-driven adventure.",
     "createdAt": "2026-11-30T10:00:00.000Z"
   }
 }
 ```
 
-`id` is a UUID and `createdAt` is an ISO 8601 timestamp. The content is a temporary echo until the Claude integration.
+`id` is a UUID and `createdAt` is an ISO 8601 timestamp. `content` is the LLM-generated text, trimmed. The example text is illustrative.
 
 ### Errors
 
-Every error uses the same shape. `details` appears only for validation errors. Internal error messages and stack traces are never sent to clients; unexpected errors are logged on the server and returned as a generic `500`.
+Every error uses the same shape. `details` appears only for validation errors. Internal error messages, provider responses and stack traces are never sent to clients. The frontend shows `error.message` to users, so messages are written for end users.
 
 ```json
 {
@@ -234,17 +257,20 @@ Every error uses the same shape. `details` appears only for validation errors. I
 }
 ```
 
-| Status      | When                                                                                                                   |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `400`       | Malformed JSON, or the body fails validation: not a JSON object, or `message` missing, not a string, empty or too long |
-| `404`       | Unknown route or unsupported method                                                                                    |
-| `413`       | Request body larger than 32kb                                                                                          |
-| other `4xx` | Other request-parsing failures (e.g. unsupported encoding); message `Invalid request`                                  |
-| `500`       | Unexpected server error (generic message only)                                                                         |
+| Status      | When                                                                                                                                                                                     |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `400`       | Malformed JSON, or the body fails validation: not a JSON object, or `message` missing, not a string, empty or too long                                                                   |
+| `404`       | Unknown route or unsupported method                                                                                                                                                      |
+| `413`       | Request body larger than 32kb                                                                                                                                                            |
+| other `4xx` | Other request-parsing failures (e.g. unsupported encoding); message `Invalid request`                                                                                                    |
+| `500`       | Unexpected server error (generic message only)                                                                                                                                           |
+| `502`       | The LLM failed in a way retrying is unlikely to fix: upstream 4xx (e.g. invalid key), invalid or incomplete response, empty text. Message: `The assistant couldn't generate a response.` |
+| `503`       | The LLM is temporarily unavailable: network failure or upstream 429/500/502/503/504. Message: `The assistant is temporarily unavailable. Please try again.`                              |
+| `504`       | No complete LLM response within 45 seconds. Message: `The assistant took too long to respond. Please try again.`                                                                         |
 
-CORS allows only the origin in `CORS_ORIGIN`, for `GET` and `POST`.
+`503` and `504` reflect a basic "retrying may help" classification, not a guarantee. The backend never retries automatically. Its 45-second LLM timeout is deliberately below the frontend's 60-second request timeout, so users receive the backend's message rather than a browser timeout.
 
-The frontend still sends the earlier `{ messages }` shape to `/chat` and expects `{ reply }`; it must be updated to this contract before the round trip works. Start with ordinary JSON; introduce SSE streaming only after the basic flow works.
+CORS allows only the origin in `CORS_ORIGIN`, for `GET` and `POST`. Start with ordinary JSON; introduce SSE streaming only after the basic flow works.
 
 The backend should eventually return validated, discriminated response blocks (for example, text and game lists) with stable identifiers and structured game metadata. The frontend renders these using known components, not arbitrary model-generated HTML or executable code.
 
@@ -263,10 +289,12 @@ npm run dev
 
 The API runs at <http://localhost:8000>. The server refuses to start, and lists the problems, if the environment is invalid.
 
-| Variable      | Required | Description                                                                      |
-| ------------- | -------- | -------------------------------------------------------------------------------- |
-| `PORT`        | No       | Port to listen on, 1–65535. Defaults to `8000`                                   |
-| `CORS_ORIGIN` | Yes      | Allowed frontend origin, e.g. `http://localhost:5173`. No path or trailing slash |
+| Variable         | Required | Description                                                                           |
+| ---------------- | -------- | ------------------------------------------------------------------------------------- |
+| `PORT`           | No       | Port to listen on, 1–65535. Defaults to `8000`                                        |
+| `CORS_ORIGIN`    | Yes      | Allowed frontend origin, e.g. `http://localhost:5173`. No path or trailing slash      |
+| `GEMINI_API_KEY` | Yes      | Google Gemini API key. Secret: keep it only in `.env`; it is never logged or returned |
+| `GEMINI_MODEL`   | Yes      | Gemini model ID, e.g. `gemini-3.5-flash-lite`. Letters, digits, `.`, `_` and `-` only |
 
 | Command                | Description                         |
 | ---------------------- | ----------------------------------- |
@@ -280,6 +308,10 @@ The API runs at <http://localhost:8000>. The server refuses to start, and lists 
 | `npm run format:check` | Check formatting                    |
 
 The pre-push hook in `.githooks/` runs lint and the format check. Enable it once per clone with `git config core.hooksPath .githooks`.
+
+Automated tests never call the real Gemini API and need no credentials: the provider tests mock `fetch`, and all other tests use a fake `LlmProvider`.
+
+`agent/experiments/` holds local learning scripts (such as the original Gemini experiment). It is ignored by Git, ESLint and Prettier and is not part of the application.
 
 Never commit `.env` or local Claude settings containing private information. Document every new variable in `.env.example`.
 
