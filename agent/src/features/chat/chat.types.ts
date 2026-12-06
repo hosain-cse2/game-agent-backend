@@ -13,5 +13,7 @@ export type ChatMessage = {
 }
 
 export type ChatResponse = {
+    // Send this back with the next message to continue the conversation.
+    conversationId: string
     message: ChatMessage
 }

@@ -1,6 +1,7 @@
 import type { ErrorRequestHandler, RequestHandler } from 'express'
 import { ZodError } from 'zod'
 import { LlmError } from '../../integrations/llm/llm.errors'
+import { HttpError } from './http-error'
 
 // Every error response has this shape, so the frontend handles errors one way.
 export type ErrorResponse = {
@@ -49,6 +50,10 @@ const toLlmResponse = (err: LlmError): { status: number; body: ErrorResponse } =
 const toResponse = (err: unknown): { status: number; body: ErrorResponse } => {
     if (err instanceof LlmError) {
         return toLlmResponse(err)
+    }
+
+    if (err instanceof HttpError) {
+        return { status: err.status, body: { error: { message: err.message } } }
     }
 
     // Every ZodError reaching this point must come from request validation.

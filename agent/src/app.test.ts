@@ -7,16 +7,19 @@ import { z } from 'zod'
 import { createApp } from './app'
 import { errorHandler } from './core/errors/error-handler'
 import { MAX_MESSAGE_LENGTH } from './features/chat/chat.schema'
+import { createConversationStore } from './features/chat/conversation.store'
 import { LlmError } from './integrations/llm/llm.errors'
 import type { LlmProvider, LlmRequest, LlmResponse } from './integrations/llm/llm.types'
 
 const ALLOWED_ORIGIN = 'http://localhost:5173'
 const OTHER_ORIGIN = 'http://evil.example'
+const UNKNOWN_CONVERSATION_ID = '550e8400-e29b-41d4-a716-446655440000'
 
 // A fake LLM provider: answers with `nextResult` and records every request.
+// A pending promise as `nextResult` keeps a request in flight.
 // The tests never call a real LLM.
 const FAKE_RESPONSE: LlmResponse = { text: 'Try Hades.', model: 'fake-model' }
-let nextResult: LlmResponse | Error = FAKE_RESPONSE
+let nextResult: LlmResponse | Error | Promise<LlmResponse> = FAKE_RESPONSE
 const llmRequests: LlmRequest[] = []
 const fakeLlmProvider: LlmProvider = {
     generate: (request) => {
@@ -29,6 +32,7 @@ const fakeLlmProvider: LlmProvider = {
 
 // The agreed response contract, checked strictly: no missing or extra fields.
 const chatResponseSchema = z.strictObject({
+    conversationId: z.uuid(),
     message: z.strictObject({
         id: z.uuid(),
         role: z.literal('assistant'),
@@ -57,7 +61,11 @@ describe('API', () => {
     let close = () => {}
 
     before(async () => {
-        const app = createApp({ corsOrigin: ALLOWED_ORIGIN, llmProvider: fakeLlmProvider })
+        const app = createApp({
+            corsOrigin: ALLOWED_ORIGIN,
+            llmProvider: fakeLlmProvider,
+            conversationStore: createConversationStore(),
+        })
         ;({ baseUrl, close } = await startServer(app))
     })
 
@@ -114,6 +122,8 @@ describe('API', () => {
                 JSON.stringify({ message: 'a'.repeat(MAX_MESSAGE_LENGTH + 1) }),
                 JSON.stringify({ message: 'a'.repeat(33 * 1024) }),
                 '{"message": "hi"',
+                JSON.stringify({ message: 'hi', conversationId: 'not-a-uuid' }),
+                JSON.stringify({ message: 'hi', conversationId: UNKNOWN_CONVERSATION_ID }),
             ]
             for (const body of invalidBodies) {
                 const res = await postChat(body)
@@ -202,6 +212,85 @@ describe('API', () => {
             const res = await postChat(JSON.stringify({ message: 'a'.repeat(33 * 1024) }))
             assert.equal(res.status, 413)
             assert.deepEqual(await res.json(), { error: { message: 'Request body is too large' } })
+        })
+    })
+
+    describe('conversations', () => {
+        // Sends a message and returns the parsed, contract-checked response.
+        const chat = async (payload: { message: string; conversationId?: string }) => {
+            const { status, body } = await sendMessage(payload)
+            assert.equal(status, 200)
+            return chatResponseSchema.parse(body)
+        }
+
+        it('starts a new conversation for each request without a conversationId', async () => {
+            const first = await chat({ message: 'hi' })
+            const second = await chat({ message: 'hi' })
+            assert.notEqual(first.conversationId, second.conversationId)
+        })
+
+        it('continues an existing conversation with its full history', async () => {
+            const { conversationId } = await chat({ message: 'My favourite game is Hades.' })
+
+            const response = await chat({ conversationId, message: 'What is my favourite game?' })
+
+            assert.equal(response.conversationId, conversationId)
+            assert.deepEqual(llmRequests[1].messages, [
+                { role: 'user', content: 'My favourite game is Hades.' },
+                { role: 'assistant', content: 'Try Hades.' },
+                { role: 'user', content: 'What is my favourite game?' },
+            ])
+        })
+
+        it('rejects an invalid conversationId with 400', async () => {
+            const { status, body } = await sendMessage({ message: 'hi', conversationId: 'abc' })
+            assert.equal(status, 400)
+            assert.deepEqual(body, {
+                error: {
+                    message: 'Invalid request body',
+                    details: [{ path: 'conversationId', message: 'conversationId must be a UUID' }],
+                },
+            })
+        })
+
+        it('returns 404 for an unknown conversationId instead of starting a new one', async () => {
+            const { status, body } = await sendMessage({
+                message: 'hi',
+                conversationId: UNKNOWN_CONVERSATION_ID,
+            })
+            assert.equal(status, 404)
+            assert.deepEqual(body, { error: { message: 'Conversation not found' } })
+            assert.equal(llmRequests.length, 0)
+        })
+
+        it('returns 409 while the same conversation is still waiting for a reply', async () => {
+            const { conversationId } = await chat({ message: 'hi' })
+
+            let release: (value: LlmResponse) => void = () => {}
+            nextResult = new Promise<LlmResponse>((resolve) => {
+                release = resolve
+            })
+            const first = postChat(JSON.stringify({ conversationId, message: 'first' }))
+            // Wait until the first request has reached the (held) LLM.
+            for (let i = 0; i < 200 && llmRequests.length < 2; i++) {
+                await new Promise((resolve) => setTimeout(resolve, 5))
+            }
+            assert.equal(llmRequests.length, 2)
+
+            const { status, body } = await sendMessage({ conversationId, message: 'second' })
+            assert.equal(status, 409)
+            assert.deepEqual(body, {
+                error: {
+                    message:
+                        'This conversation is still waiting for a reply. Please try again shortly.',
+                },
+            })
+
+            release(FAKE_RESPONSE)
+            assert.equal((await first).status, 200)
+            // The conversation is free again afterwards.
+            nextResult = FAKE_RESPONSE
+            await chat({ conversationId, message: 'third' })
         })
     })
 
