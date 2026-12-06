@@ -94,13 +94,16 @@ game-agent-backend/
 │   │   │   └── env.test.ts
 │   │   ├── core/
 │   │   │   └── errors/
-│   │   │       └── error-handler.ts  # 404 handler and central error handler
+│   │   │       ├── error-handler.ts  # 404 handler and central error handler
+│   │   │       └── http-error.ts     # HttpError: expected client errors (404, 409)
 │   │   ├── features/
 │   │   │   └── chat/
-│   │   │       ├── chat.routes.ts      # createChatRouter(llm): POST /api/chat
-│   │   │       ├── chat.controller.ts  # createPostChat(llm): validates, replies
-│   │   │       ├── chat.service.ts     # generateReply(llm, message): calls the LLM
+│   │   │       ├── chat.routes.ts      # createChatRouter(chatService): POST /api/chat
+│   │   │       ├── chat.controller.ts  # createPostChat(chatService): validates, replies
+│   │   │       ├── chat.service.ts     # createChatService(): history, LLM call, in-flight guard
 │   │   │       ├── chat.service.test.ts
+│   │   │       ├── conversation.store.ts  # createConversationStore(): in-memory Map
+│   │   │       ├── conversation.store.test.ts
 │   │   │       ├── chat.schema.ts      # Zod request schema
 │   │   │       └── chat.types.ts       # Request and response types
 │   │   ├── integrations/
@@ -130,21 +133,33 @@ game-agent-backend/
 └── README.md
 ```
 
-Implemented: validated environment configuration, CORS, centralized error handling, `GET /health` and `POST /api/chat` answered by the Gemini API through the `LlmProvider` abstraction. The MCP server and all other target modules below are still placeholders. Do not treat planned modules as implemented.
+Implemented: validated environment configuration, CORS, centralized error handling, `GET /health` and `POST /api/chat` answered by the Gemini API through the `LlmProvider` abstraction, with multi-turn conversations kept in memory. The MCP server and all other target modules below are still placeholders. Do not treat planned modules as implemented.
 
 ### LLM integration
 
 ```text
-index.ts → createApp() → createChatRouter() → createPostChat() → generateReply() → LlmProvider
-                                                                                       ▲
-                                                     createGeminiProvider() ───────────┘ (injected in index.ts)
+index.ts → createApp() → createChatRouter() → createPostChat() → createChatService() ─→ LlmProvider
+   │                                                                     │                  ▲
+   │                                                                     └→ ConversationStore
+   ├─ createGeminiProvider() ───────────────────────────────────────────────────────────────┘
+   └─ createConversationStore()   (both created once in index.ts and injected)
 ```
 
-- **Functional-first architecture.** Components are created by factory functions, and dependencies are passed in manually (no DI framework) and kept in closures. Classes are used only where they add something, such as `LlmError` for `instanceof` checks.
+- **Functional-first architecture.** Components are created by factory functions, and dependencies are passed in manually (no DI framework) and kept in closures. Classes are used only where they add something, such as `LlmError` and `HttpError` for `instanceof` checks.
 - **Dependency inversion.** `features/chat` depends on the `LlmProvider` type only. `index.ts` is the composition root and the only file that knows Gemini is in use. Tests pass a fake provider.
-- **Current behavior.** One request per user message: a fixed GameAgent system prompt, only the current message (no history), `temperature: 1`, `maxOutputTokens: 1024`, a 45-second timeout covering the whole exchange, no retries and no streaming.
+- **Current behavior.** One LLM request per user message, containing a fixed GameAgent system prompt and the **whole conversation so far** plus the new message, with `temperature: 1`, `maxOutputTokens: 1024`, a 45-second timeout covering the whole exchange, no retries and no streaming.
+- **The provider is stateless.** `LlmProvider.generate()` receives the full ordered message list on every call and knows nothing about conversation IDs or storage.
 - **Gemini responses are untrusted.** The provider checks the HTTP status, then validates the body with Zod (`safeParse`), takes the first candidate, requires `finishReason: STOP`, removes thought parts and rejects empty text. Token usage is mapped to `LlmUsage`; `modelVersion` falls back to the configured model.
 - **Failures** become an `LlmError` carrying only sanitized diagnostics (kind, upstream status, retryable flag, provider reason code). Raw provider messages and response bodies are never stored, logged or returned.
+
+### Conversation state
+
+The backend owns conversation history. The client sends only its latest message and, after the first reply, the `conversationId` the server returned.
+
+- **Store.** `createConversationStore()` keeps conversations (`{ id, messages }`, oldest message first) in a `Map` inside a closure. One store is created in `index.ts` and lives as long as the process; tests create their own. Stored conversations are frozen copies, so callers can't change history by accident.
+- **Turns are saved only after success.** The service sends the stored history plus the new user message to the LLM, and saves the user message and the reply together only when the LLM call succeeds. A failed call changes nothing, and a failed first message creates no conversation.
+- **Concurrent requests.** While a conversation waits for a reply, another message to it gets `409`. Different conversations run concurrently. The guard is a `Set` in the service and is always released (`try`/`finally`).
+- **Temporary limitations (learning stage).** Conversations live in memory only: they are lost when the backend restarts, are not shared between processes, and the concurrency guard covers a single process. History grows without limit and is sent in full every time (no token budget, truncation or summarization yet). There is no authentication, so anyone who knows a conversation ID can continue that conversation.
 
 ### Target Agent modules
 
@@ -196,22 +211,29 @@ The LLM is a probabilistic component. Never assume that valid-looking model outp
 
 ## 8. Implementation roadmap
 
-| Phase | Deliverable                                                              | Status                                 |
-| ----- | ------------------------------------------------------------------------ | -------------------------------------- |
-| 1     | Express, TypeScript, linting, formatting, health endpoint                | Done                                   |
-| 2     | Environment validation, error handling, frontend/backend chat round trip | Done (2A backend, 2B frontend)         |
-| 3     | Direct single-turn LLM integration (Gemini API behind `LlmProvider`)     | Done                                   |
-| 4     | Structured outputs, validation, error handling and bounded retries       | Planned                                |
-| 5     | Manual tool calling with a small tool registry                           | Planned                                |
-| 6     | Manual Agent Loop with termination and execution limits                  | Planned                                |
-| 7     | Separate MCP server, discovery and real game data                        | Planned                                |
-| 8     | Persistence, watchlist, conversation history and user memory             | Planned                                |
-| 9     | One minimal RAG ingestion and retrieval flow                             | Planned                                |
-| 10    | Personalized agent combining tools, memory and RAG                       | Planned                                |
-| 11    | Testing, Docker, CI/CD and deployment hardening                          | Planned; test incrementally throughout |
-| 12    | Compare/refactor using AI frameworks                                     | Later                                  |
+| Stage | Deliverable                                                                                                                             | Status                                                 |
+| ----- | --------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| 1     | Express, TypeScript, linting, formatting, health endpoint                                                                               | Done                                                   |
+| 2     | Environment validation, error handling, frontend/backend chat round trip                                                                | Done (2A backend, 2B frontend)                         |
+| 3     | Direct single-turn LLM integration (Gemini API behind `LlmProvider`)                                                                    | Done                                                   |
+| 4     | **Conversation State and Context Management** (4A–4F below)                                                                             | In progress                                            |
+| 4A    | Multi-turn LLM communication: the full ordered history is sent to the stateless `LlmProvider`                                           | Backend done; frontend integration pending             |
+| 4B    | Conversation state and persistence: server-owned history keyed by `conversationId`, in-memory store, per-conversation concurrency guard | Backend done (in memory); frontend integration pending |
+| 4C    | Tokens and context windows                                                                                                              | Planned                                                |
+| 4D    | Context engineering                                                                                                                     | Planned                                                |
+| 4E    | Reliability and deterministic control                                                                                                   | Planned                                                |
+| 4F    | Framework comparison and verification                                                                                                   | Planned                                                |
+| 5     | Structured outputs and deterministic validation, with error handling and bounded retries                                                | Planned                                                |
+| 6     | Manual tool calling with a small tool registry                                                                                          | Planned                                                |
+| 7     | Manual Agent Loop with termination and execution limits                                                                                 | Planned                                                |
+| 8     | Separate MCP server, discovery and real game data                                                                                       | Planned                                                |
+| 9     | Persistent storage, watchlist, durable conversation history and user memory                                                             | Planned                                                |
+| 10    | One minimal RAG ingestion and retrieval flow                                                                                            | Planned                                                |
+| 11    | Personalized agent combining tools, memory and RAG                                                                                      | Planned                                                |
+| 12    | Testing, Docker, CI/CD and deployment hardening                                                                                         | Planned; test incrementally throughout                 |
+| 13    | Compare/refactor using AI frameworks                                                                                                    | Later                                                  |
 
-The first milestone, `React → POST /api/chat → Express → JSON response → React`, is complete. Stage 3 replaces the temporary echo with Gemini-generated text without changing the API contract. Real game data arrives with the MCP server.
+The first milestone, `React → POST /api/chat → Express → JSON response → React`, is complete. Stage 3 replaced the temporary echo with Gemini-generated text without changing the API contract. Stages 4A + 4B add multi-turn conversations on the backend; the response gained a `conversationId` field. Real game data arrives with the MCP server.
 
 ## 9. API and frontend coordination
 
@@ -227,12 +249,22 @@ Request (JSON, at most 32kb):
 { "message": "Recommend an RPG game" }
 ```
 
-`message` is required. It must be a string, is trimmed, and must be 1–4000 characters after trimming.
+To continue a conversation, also send the `conversationId` from an earlier response:
+
+```json
+{
+  "conversationId": "9b2f6c1e-3d4a-4f8b-a1c2-5e6d7f8a9b0c",
+  "message": "Something shorter?"
+}
+```
+
+`message` is required. It must be a string, is trimmed, and must be 1–4000 characters after trimming. `conversationId` is optional and must be a UUID. Without it, a new conversation starts. With an unknown one, the request fails with `404`: the server never silently starts a replacement, because the client would lose its context unnoticed. Conversations are lost when the backend restarts, after which their IDs return `404`; the client should then start a new conversation.
 
 Response `200`:
 
 ```json
 {
+  "conversationId": "9b2f6c1e-3d4a-4f8b-a1c2-5e6d7f8a9b0c",
   "message": {
     "id": "4e30915d-918e-4922-a601-0c284d32da65",
     "role": "assistant",
@@ -242,7 +274,7 @@ Response `200`:
 }
 ```
 
-`id` is a UUID and `createdAt` is an ISO 8601 timestamp. `content` is the LLM-generated text, trimmed. The example text is illustrative.
+`conversationId` is returned on every successful response. `id` is a UUID and `createdAt` is an ISO 8601 timestamp. `content` is the LLM-generated text, trimmed. The example text is illustrative.
 
 ### Errors
 
@@ -259,8 +291,9 @@ Every error uses the same shape. `details` appears only for validation errors. I
 
 | Status      | When                                                                                                                                                                                     |
 | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `400`       | Malformed JSON, or the body fails validation: not a JSON object, or `message` missing, not a string, empty or too long                                                                   |
-| `404`       | Unknown route or unsupported method                                                                                                                                                      |
+| `400`       | Malformed JSON, or the body fails validation: not a JSON object, `message` missing, not a string, empty or too long, or `conversationId` not a UUID                                      |
+| `404`       | Unknown route or unsupported method; or an unknown `conversationId` (message `Conversation not found`)                                                                                   |
+| `409`       | The conversation is still waiting for the reply to an earlier message. Message: `This conversation is still waiting for a reply. Please try again shortly.`                              |
 | `413`       | Request body larger than 32kb                                                                                                                                                            |
 | other `4xx` | Other request-parsing failures (e.g. unsupported encoding); message `Invalid request`                                                                                                    |
 | `500`       | Unexpected server error (generic message only)                                                                                                                                           |
@@ -274,7 +307,7 @@ CORS allows only the origin in `CORS_ORIGIN`, for `GET` and `POST`. Start with o
 
 The backend should eventually return validated, discriminated response blocks (for example, text and game lists) with stable identifiers and structured game metadata. The frontend renders these using known components, not arbitrary model-generated HTML or executable code.
 
-Define request/response schemas jointly with the frontend before implementation. Conversation IDs, authentication, pagination and streaming contracts should be introduced deliberately, not assumed to exist.
+Define request/response schemas jointly with the frontend before implementation. Authentication, pagination and streaming contracts should be introduced deliberately, not assumed to exist.
 
 ## 10. Local development
 
