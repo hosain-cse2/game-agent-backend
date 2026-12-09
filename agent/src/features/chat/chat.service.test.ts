@@ -8,16 +8,25 @@ import type {
     LlmProvider,
     LlmRequest,
     LlmResponse,
+    TokenUsage,
 } from '../../integrations/llm/llm.types'
+import type { Logger } from './chat.service'
 import { createChatService, MAX_OUTPUT_TOKENS, SYSTEM_PROMPT, TEMPERATURE } from './chat.service'
 import { createConversationStore } from './conversation.store'
+import { EMPTY_CONVERSATION_USAGE } from './conversation.usage'
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const UNKNOWN_ID = '550e8400-e29b-41d4-a716-446655440000'
 
 const user = (content: string): LlmMessage => ({ role: 'user', content })
 const assistant = (content: string): LlmMessage => ({ role: 'assistant', content })
-const reply = (text: string): LlmResponse => ({ text, model: 'fake-model' })
+const reply = (text: string, usage?: TokenUsage): LlmResponse =>
+    usage === undefined ? { text, model: 'fake-model' } : { text, model: 'fake-model', usage }
+const tokens = (inputTokens: number, outputTokens: number, totalTokens: number): TokenUsage => ({
+    inputTokens,
+    outputTokens,
+    totalTokens,
+})
 
 // A promise the test resolves or rejects later, to hold a request "in flight".
 const deferred = () => {
@@ -31,6 +40,7 @@ const deferred = () => {
 }
 
 // A fake LLM: records every request and answers with whatever `next` returns.
+// A fake logger records every log call instead of printing it.
 const setup = () => {
     const requests: LlmRequest[] = []
     let next = (): Promise<LlmResponse> => Promise.resolve(reply('Reply'))
@@ -40,15 +50,19 @@ const setup = () => {
             return next()
         },
     }
+    const logs: unknown[][] = []
+    const logger: Logger = { info: (...args: unknown[]) => void logs.push(args) }
     const conversations = createConversationStore()
-    const chat = createChatService({ llm, conversations })
+    const chat = createChatService({ llm, conversations, logger })
 
     return {
         chat,
         conversations,
         requests,
-        replyWith: (text: string) => {
-            next = () => Promise.resolve(reply(text))
+        logs,
+        logger,
+        replyWith: (text: string, usage?: TokenUsage) => {
+            next = () => Promise.resolve(reply(text, usage))
         },
         failWith: (error: Error) => {
             next = () => Promise.reject(error)
@@ -239,6 +253,179 @@ describe('createChatService', () => {
                 user('U2 again'),
                 assistant('R2'),
             ])
+        })
+    })
+
+    describe('token usage', () => {
+        it('accumulates reported usage across turns, keeping the provider total', async () => {
+            const { chat, conversations, replyWith } = setup()
+            replyWith('R1', tokens(12, 4, 30))
+            const { conversationId } = await chat.sendMessage({ message: 'U1' })
+            assert.deepEqual(conversations.get(conversationId)?.usage, {
+                inputTokens: 12,
+                outputTokens: 4,
+                totalTokens: 30,
+                reportedTurns: 1,
+                unreportedTurns: 0,
+            })
+
+            replyWith('R2', tokens(40, 6, 50))
+            await chat.sendMessage({ conversationId, message: 'U2' })
+            replyWith('R3', tokens(70, 5, 75))
+            await chat.sendMessage({ conversationId, message: 'U3' })
+
+            assert.deepEqual(conversations.get(conversationId)?.usage, {
+                inputTokens: 122,
+                outputTokens: 15,
+                totalTokens: 155, // not 122 + 15
+                reportedTurns: 3,
+                unreportedTurns: 0,
+            })
+        })
+
+        it('marks accounting incomplete when a turn reports no usage', async () => {
+            const { chat, conversations, replyWith } = setup()
+            replyWith('R1', tokens(10, 2, 12))
+            const { conversationId } = await chat.sendMessage({ message: 'U1' })
+            replyWith('R2') // provider reported no usage
+            await chat.sendMessage({ conversationId, message: 'U2' })
+
+            assert.deepEqual(conversations.get(conversationId)?.usage, {
+                inputTokens: 10,
+                outputTokens: 2,
+                totalTokens: 12,
+                reportedTurns: 1,
+                unreportedTurns: 1,
+            })
+        })
+
+        it('keeps usage separate per conversation', async () => {
+            const { chat, conversations, replyWith } = setup()
+            replyWith('A', tokens(10, 1, 11))
+            const a = await chat.sendMessage({ message: 'A' })
+            replyWith('B', tokens(500, 50, 550))
+            const b = await chat.sendMessage({ message: 'B' })
+            replyWith('A2', tokens(20, 2, 22))
+            await chat.sendMessage({ conversationId: a.conversationId, message: 'A2' })
+
+            assert.equal(conversations.get(a.conversationId)?.usage.totalTokens, 33)
+            assert.equal(conversations.get(b.conversationId)?.usage.totalTokens, 550)
+        })
+
+        it('adds nothing when inference fails, and counts the retry once', async () => {
+            const { chat, conversations, replyWith, failWith } = setup()
+            replyWith('R1', tokens(10, 2, 12))
+            const { conversationId } = await chat.sendMessage({ message: 'U1' })
+            const before = conversations.get(conversationId)?.usage
+
+            failWith(new LlmError({ kind: 'incomplete', retryable: false, reason: 'MAX_TOKENS' }))
+            await assert.rejects(chat.sendMessage({ conversationId, message: 'U2' }), LlmError)
+            assert.equal(conversations.get(conversationId)?.usage, before)
+
+            replyWith('R2', tokens(20, 3, 23))
+            await chat.sendMessage({ conversationId, message: 'U2' })
+            assert.deepEqual(conversations.get(conversationId)?.usage, {
+                inputTokens: 30,
+                outputTokens: 5,
+                totalTokens: 35,
+                reportedTurns: 2,
+                unreportedTurns: 0,
+            })
+        })
+
+        it('counts nothing for a request rejected with 409', async () => {
+            const { chat, conversations, replyWith, hold } = setup()
+            replyWith('R1', tokens(10, 2, 12))
+            const { conversationId } = await chat.sendMessage({ message: 'U1' })
+            const pending = hold()
+
+            const first = chat.sendMessage({ conversationId, message: 'U2' })
+            await assert.rejects(
+                chat.sendMessage({ conversationId, message: 'U3' }),
+                isHttpError(409),
+            )
+            pending.resolve(reply('R2', tokens(20, 3, 23)))
+            await first
+
+            assert.equal(conversations.get(conversationId)?.usage.totalTokens, 35)
+            assert.equal(conversations.get(conversationId)?.usage.reportedTurns, 2)
+        })
+
+        it('logs per-turn and cumulative usage without message content or the full ID', async () => {
+            const { chat, logs, replyWith } = setup()
+            replyWith('Secret reply', tokens(12, 4, 30))
+            const { conversationId } = await chat.sendMessage({ message: 'Secret question' })
+            replyWith('Another secret')
+            await chat.sendMessage({ conversationId, message: 'Second secret' })
+            const shortId = conversationId.slice(0, 8)
+
+            assert.deepEqual(logs, [
+                [
+                    'LLM usage',
+                    {
+                        conversationId: shortId,
+                        model: 'fake-model',
+                        turn: tokens(12, 4, 30),
+                        conversation: {
+                            ...tokens(12, 4, 30),
+                            reportedTurns: 1,
+                            unreportedTurns: 0,
+                        },
+                    },
+                ],
+                [
+                    'LLM usage',
+                    {
+                        conversationId: shortId,
+                        model: 'fake-model',
+                        turn: 'unreported',
+                        conversation: {
+                            ...tokens(12, 4, 30),
+                            reportedTurns: 1,
+                            unreportedTurns: 1,
+                        },
+                    },
+                ],
+            ])
+            assert.doesNotMatch(JSON.stringify(logs), /[Ss]ecret/)
+            assert.ok(!JSON.stringify(logs).includes(conversationId))
+        })
+
+        it('logs nothing when inference fails', async () => {
+            const { chat, logs, failWith } = setup()
+            failWith(new LlmError({ kind: 'timeout', retryable: true }))
+            await assert.rejects(chat.sendMessage({ message: 'U1' }), LlmError)
+            assert.equal(logs.length, 0)
+        })
+
+        it('still returns and keeps a saved turn when logging throws', async (t: TestContext) => {
+            const { chat, conversations, logger, replyWith } = setup()
+            t.mock.method(logger, 'info', () => {
+                throw new Error('log sink is down')
+            })
+            replyWith('R1', tokens(10, 2, 12))
+            const first = await chat.sendMessage({ message: 'U1' })
+            replyWith('R2', tokens(20, 3, 23))
+
+            const second = await chat.sendMessage({
+                conversationId: first.conversationId,
+                message: 'U2',
+            })
+
+            assert.equal(second.message.content, 'R2')
+            const saved = conversations.get(first.conversationId)
+            assert.equal(saved?.messages.length, 4)
+            assert.equal(saved?.usage.totalTokens, 35)
+        })
+
+        it('starts a new conversation from empty usage', async () => {
+            const { chat, conversations, replyWith } = setup()
+            replyWith('R1')
+            const { conversationId } = await chat.sendMessage({ message: 'U1' })
+            assert.deepEqual(conversations.get(conversationId)?.usage, {
+                ...EMPTY_CONVERSATION_USAGE,
+                unreportedTurns: 1,
+            })
         })
     })
 })

@@ -1,18 +1,22 @@
 import { randomUUID } from 'node:crypto'
 import type { LlmMessage } from '../../integrations/llm/llm.types'
+import type { ConversationUsage } from './conversation.usage'
 
-// A conversation is its server-generated ID and its ordered messages (oldest first).
+// A conversation is its server-generated ID, its ordered messages (oldest first)
+// and the cumulative token usage reported for those messages.
 export type Conversation = {
     readonly id: string
     readonly messages: readonly LlmMessage[]
+    readonly usage: ConversationUsage
 }
 
 export type ConversationStore = {
     // Saves a new conversation under a new unique ID.
-    create: (messages: readonly LlmMessage[]) => Conversation
+    create: (messages: readonly LlmMessage[], usage: ConversationUsage) => Conversation
     get: (id: string) => Conversation | undefined
-    // Replaces the messages of an existing conversation.
-    update: (id: string, messages: readonly LlmMessage[]) => Conversation
+    // Replaces the messages and usage of an existing conversation in one step,
+    // so a turn and its usage are always saved together.
+    update: (id: string, messages: readonly LlmMessage[], usage: ConversationUsage) => Conversation
 }
 
 // Stores frozen copies: neither callers nor later changes to the arrays they
@@ -25,21 +29,29 @@ const freezeMessages = (messages: readonly LlmMessage[]): readonly LlmMessage[] 
 export const createConversationStore = (): ConversationStore => {
     const conversations = new Map<string, Conversation>()
 
-    const save = (id: string, messages: readonly LlmMessage[]): Conversation => {
-        const conversation = Object.freeze({ id, messages: freezeMessages(messages) })
+    const save = (
+        id: string,
+        messages: readonly LlmMessage[],
+        usage: ConversationUsage,
+    ): Conversation => {
+        const conversation = Object.freeze({
+            id,
+            messages: freezeMessages(messages),
+            usage: Object.freeze({ ...usage }),
+        })
         conversations.set(id, conversation)
         return conversation
     }
 
     return {
-        create: (messages) => save(randomUUID(), messages),
+        create: (messages, usage) => save(randomUUID(), messages, usage),
         get: (id) => conversations.get(id),
-        update: (id, messages) => {
+        update: (id, messages, usage) => {
             if (!conversations.has(id)) {
                 // A bug in the caller, not a client error: callers check get() first.
                 throw new Error('Cannot update a conversation that does not exist')
             }
-            return save(id, messages)
+            return save(id, messages, usage)
         },
     }
 }
