@@ -113,7 +113,7 @@ describe('createGeminiProvider', () => {
             })
         })
 
-        it('falls back to the configured model and omits usage when absent', async (t) => {
+        it('falls back to the configured model and reports unknown usage when absent', async (t) => {
             const { candidates } = successBody
             mockFetch(t, jsonResponse({ candidates }))
 
@@ -204,10 +204,79 @@ describe('createGeminiProvider', () => {
             await assertRejectsWith({ kind: 'invalid_response', retryable: false })
         })
 
-        it('rejects invalid token counts', async (t) => {
-            mockFetch(t, jsonResponse({ ...successBody, usageMetadata: { totalTokenCount: -1 } }))
+        it('still rejects invalid answer content when usage metadata is valid', async (t) => {
+            mockFetch(t, jsonResponse({ ...successBody, candidates: [{ finishReason: 42 }] }))
             await assertRejectsWith({ kind: 'invalid_response', retryable: false })
         })
+    })
+
+    describe('token usage', () => {
+        const usageFrom = async (t: TestContext, usageMetadata: unknown) => {
+            mockFetch(t, jsonResponse({ ...successBody, usageMetadata }))
+            return (await generate()).usage
+        }
+
+        it('maps Gemini counts to provider-independent names', async (t) => {
+            const usage = await usageFrom(t, {
+                promptTokenCount: 120,
+                candidatesTokenCount: 15,
+                totalTokenCount: 135,
+            })
+            assert.deepEqual(usage, { inputTokens: 120, outputTokens: 15, totalTokens: 135 })
+        })
+
+        it('keeps the reported total even when it exceeds input + output', async (t) => {
+            // Thinking tokens are part of Gemini's total but not of candidatesTokenCount.
+            const usage = await usageFrom(t, {
+                promptTokenCount: 12,
+                candidatesTokenCount: 4,
+                thoughtsTokenCount: 14,
+                totalTokenCount: 30,
+            })
+            assert.deepEqual(usage, { inputTokens: 12, outputTokens: 4, totalTokens: 30 })
+        })
+
+        it('exposes no Gemini-specific usage fields', async (t) => {
+            const usage = await usageFrom(t, {
+                promptTokenCount: 1,
+                candidatesTokenCount: 1,
+                totalTokenCount: 2,
+                thoughtsTokenCount: 0,
+                promptTokensDetails: [{ modality: 'TEXT', tokenCount: 1 }],
+            })
+            assert.deepEqual(Object.keys(usage ?? {}).sort(), [
+                'inputTokens',
+                'outputTokens',
+                'totalTokens',
+            ])
+        })
+
+        const unknownUsageCases: [string, unknown][] = [
+            ['a missing count', { promptTokenCount: 12, totalTokenCount: 30 }],
+            ['an empty object', {}],
+            [
+                'a negative count',
+                { promptTokenCount: 12, candidatesTokenCount: 4, totalTokenCount: -1 },
+            ],
+            [
+                'a fractional count',
+                { promptTokenCount: 1.5, candidatesTokenCount: 4, totalTokenCount: 30 },
+            ],
+            [
+                'a string count',
+                { promptTokenCount: '12', candidatesTokenCount: 4, totalTokenCount: 30 },
+            ],
+            ['null', null],
+            ['a non-object', 'lots of tokens'],
+        ]
+        for (const [name, usageMetadata] of unknownUsageCases) {
+            it(`reports unknown usage, not zero, for ${name}, and still returns the answer`, async (t) => {
+                mockFetch(t, jsonResponse({ ...successBody, usageMetadata }))
+                const response = await generate()
+                assert.equal(response.text, 'Try Hades.')
+                assert.equal(response.usage, undefined)
+            })
+        }
     })
 
     describe('incomplete generations', () => {

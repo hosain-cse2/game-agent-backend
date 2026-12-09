@@ -104,6 +104,8 @@ game-agent-backend/
 │   │   │       ├── chat.service.test.ts
 │   │   │       ├── conversation.store.ts  # createConversationStore(): in-memory Map
 │   │   │       ├── conversation.store.test.ts
+│   │   │       ├── conversation.usage.ts  # addTurnUsage(): cumulative token usage (pure)
+│   │   │       ├── conversation.usage.test.ts
 │   │   │       ├── chat.schema.ts      # Zod request schema
 │   │   │       └── chat.types.ts       # Request and response types
 │   │   ├── integrations/
@@ -149,17 +151,41 @@ index.ts → createApp() → createChatRouter() → createPostChat() → createC
 - **Dependency inversion.** `features/chat` depends on the `LlmProvider` type only. `index.ts` is the composition root and the only file that knows Gemini is in use. Tests pass a fake provider.
 - **Current behavior.** One LLM request per user message, containing a fixed GameAgent system prompt and the **whole conversation so far** plus the new message, with `temperature: 1`, `maxOutputTokens: 1024`, a 45-second timeout covering the whole exchange, no retries and no streaming.
 - **The provider is stateless.** `LlmProvider.generate()` receives the full ordered message list on every call and knows nothing about conversation IDs or storage.
-- **Gemini responses are untrusted.** The provider checks the HTTP status, then validates the body with Zod (`safeParse`), takes the first candidate, requires `finishReason: STOP`, removes thought parts and rejects empty text. Token usage is mapped to `LlmUsage`; `modelVersion` falls back to the configured model.
+- **Gemini responses are untrusted.** The provider checks the HTTP status, then validates the body with Zod (`safeParse`), takes the first candidate, requires `finishReason: STOP`, removes thought parts and rejects empty text. Token usage is mapped to the provider-independent `TokenUsage` (see [Token accounting](#token-accounting)); `modelVersion` falls back to the configured model.
 - **Failures** become an `LlmError` carrying only sanitized diagnostics (kind, upstream status, retryable flag, provider reason code). Raw provider messages and response bodies are never stored, logged or returned.
 
 ### Conversation state
 
 The backend owns conversation history. The client sends only its latest message and, after the first reply, the `conversationId` the server returned.
 
-- **Store.** `createConversationStore()` keeps conversations (`{ id, messages }`, oldest message first) in a `Map` inside a closure. One store is created in `index.ts` and lives as long as the process; tests create their own. Stored conversations are frozen copies, so callers can't change history by accident.
+- **Store.** `createConversationStore()` keeps conversations (`{ id, messages, usage }`, oldest message first) in a `Map` inside a closure. One store is created in `index.ts` and lives as long as the process; tests create their own. Stored conversations are frozen copies, so callers can't change history by accident.
 - **Turns are saved only after success.** The service sends the stored history plus the new user message to the LLM, and saves the user message and the reply together only when the LLM call succeeds. A failed call changes nothing, and a failed first message creates no conversation.
 - **Concurrent requests.** While a conversation waits for a reply, another message to it gets `409`. Different conversations run concurrently. The guard is a `Set` in the service and is always released (`try`/`finally`).
 - **Temporary limitations (learning stage).** Conversations live in memory only: they are lost when the backend restarts, are not shared between processes, and the concurrency guard covers a single process. History grows without limit and is sent in full every time (no token budget, truncation or summarization yet). There is no authentication, so anyone who knows a conversation ID can continue that conversation.
+
+### Token accounting
+
+Observational token accounting, added in Stage 4C.4. It is not billing data and has no effect on behavior: nothing is trimmed, limited or priced yet.
+
+- **Per inference.** `LlmResponse.usage` is an optional `TokenUsage` (`inputTokens`, `outputTokens`, `totalTokens`). The Gemini provider maps `promptTokenCount → inputTokens`, `candidatesTokenCount → outputTokens` and `totalTokenCount → totalTokens`. No Gemini field names leave `integrations/llm/gemini`.
+- **The provider's total is kept as reported.** It is never computed as `inputTokens + outputTokens`: Gemini's total also includes other categories, such as thinking tokens (`thoughtsTokenCount`), so it can be larger.
+- **Unknown is not zero.** Each count must be a non-negative integer. If `usageMetadata` is missing, or any of the three counts is missing or invalid, usage is `undefined` (unknown). Invalid usage never rejects an otherwise valid answer; the answer content itself is still validated strictly.
+- **Per conversation.** Each conversation stores a frozen `ConversationUsage`: the summed `inputTokens`, `outputTokens` and `totalTokens` of turns that reported usage, plus `reportedTurns` and `unreportedTurns`. When `unreportedTurns > 0`, the totals are known to be incomplete. `addTurnUsage()` is a pure function; there is no token service.
+- **Counted exactly once, only for saved turns.** A turn's usage is added in the same `update()` that saves the turn, after a successful reply and under the per-conversation in-flight guard. Failed calls, `409` rejections and failed first messages add nothing. The totals therefore describe **reported usage of successfully saved turns**, not actual billable consumption: a request that fails after Gemini processed it (for example `MAX_TOKENS` or a timeout) may still be billed but is not counted.
+- **Not in the API.** Usage is not part of the `/api/chat` response.
+- **Logging.** After each saved turn the service logs one `console.info('LLM usage', { conversationId, model, turn, conversation })` line, where `turn` is the turn's `TokenUsage` or `'unreported'` and `conversation` is the cumulative usage. It contains no message content and no keys, and only the first 8 characters of the conversation ID: enough to match log lines, while the full ID (which lets anyone continue the conversation) never reaches the logs. A logging failure is ignored, so it can never turn a saved turn into an error response.
+
+#### Model limits
+
+Verified for the configured model `gemini-3.5-flash-lite` (version `3.5-flash-lite-07-2026`) with the Gemini model metadata API (`GET https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite`) on 2026-12-07:
+
+| Limit                                             | Value     | Set by                                                 |
+| ------------------------------------------------- | --------- | ------------------------------------------------------ |
+| Input token limit (context window for the prompt) | 1,048,576 | Model capacity (`inputTokenLimit`)                     |
+| Output token limit                                | 65,536    | Model capacity (`outputTokenLimit`)                    |
+| `maxOutputTokens`                                 | 1,024     | Application (`MAX_OUTPUT_TOKENS` in `chat.service.ts`) |
+
+Model capacity is the most the model can accept or produce. `maxOutputTokens` is our own, much lower cap per reply, chosen to keep answers short and costs bounded; a reply that reaches it ends with `finishReason: MAX_TOKENS` and is rejected as incomplete (`502`). The model also supports thinking, and thinking tokens count towards the reported total. Limits differ between models and versions: re-check them when `GEMINI_MODEL` changes.
 
 ### Target Agent modules
 
@@ -219,7 +245,7 @@ The LLM is a probabilistic component. Never assume that valid-looking model outp
 | 4     | **Conversation State and Context Management** (4A–4F below)                                                                             | In progress                                            |
 | 4A    | Multi-turn LLM communication: the full ordered history is sent to the stateless `LlmProvider`                                           | Backend done; frontend integration pending             |
 | 4B    | Conversation state and persistence: server-owned history keyed by `conversationId`, in-memory store, per-conversation concurrency guard | Backend done (in memory); frontend integration pending |
-| 4C    | Tokens and context windows                                                                                                              | Planned                                                |
+| 4C    | Tokens and context windows: provider-independent token accounting, cumulative per-conversation usage, verified model limits             | Done (backend)                                         |
 | 4D    | Context engineering                                                                                                                     | Planned                                                |
 | 4E    | Reliability and deterministic control                                                                                                   | Planned                                                |
 | 4F    | Framework comparison and verification                                                                                                   | Planned                                                |

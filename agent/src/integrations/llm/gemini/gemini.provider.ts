@@ -1,5 +1,5 @@
 import { isRetryableStatus, LlmError } from '../llm.errors'
-import type { LlmMessage, LlmProvider, LlmRequest, LlmResponse, LlmUsage } from '../llm.types'
+import type { LlmMessage, LlmProvider, LlmRequest, LlmResponse, TokenUsage } from '../llm.types'
 import type { GeminiContent, GeminiRequest, GeminiResponse } from './gemini.schema'
 import { geminiResponseSchema } from './gemini.schema'
 
@@ -107,7 +107,9 @@ const postToGemini = async (
 
 // ---- Response mapping: Gemini → provider-independent ----
 
-const toUsage = (metadata: GeminiResponse['usageMetadata']): LlmUsage | undefined =>
+// The schema already turned missing or invalid metadata into undefined.
+// totalTokens is Gemini's own total (it also counts thinking tokens), never a sum.
+const toUsage = (metadata: GeminiResponse['usageMetadata']): TokenUsage | undefined =>
     metadata === undefined
         ? undefined
         : {

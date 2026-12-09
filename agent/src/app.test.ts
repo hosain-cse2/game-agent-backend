@@ -17,8 +17,13 @@ const UNKNOWN_CONVERSATION_ID = '550e8400-e29b-41d4-a716-446655440000'
 
 // A fake LLM provider: answers with `nextResult` and records every request.
 // A pending promise as `nextResult` keeps a request in flight.
-// The tests never call a real LLM.
-const FAKE_RESPONSE: LlmResponse = { text: 'Try Hades.', model: 'fake-model' }
+// The tests never call a real LLM. Usage is included so the strict contract
+// check below proves token usage never leaks into the public response.
+const FAKE_RESPONSE: LlmResponse = {
+    text: 'Try Hades.',
+    model: 'fake-model',
+    usage: { inputTokens: 10, outputTokens: 3, totalTokens: 20 },
+}
 let nextResult: LlmResponse | Error | Promise<LlmResponse> = FAKE_RESPONSE
 const llmRequests: LlmRequest[] = []
 const fakeLlmProvider: LlmProvider = {
@@ -65,6 +70,7 @@ describe('API', () => {
             corsOrigin: ALLOWED_ORIGIN,
             llmProvider: fakeLlmProvider,
             conversationStore: createConversationStore(),
+            logger: { info: () => {} },
         })
         ;({ baseUrl, close } = await startServer(app))
     })

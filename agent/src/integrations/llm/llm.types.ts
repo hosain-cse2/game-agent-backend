@@ -15,16 +15,19 @@ export type LlmRequest = {
     maxOutputTokens?: number
 }
 
-export type LlmUsage = {
-    inputTokens?: number
-    outputTokens?: number
-    totalTokens?: number
+// Token counts as reported by the provider for one inference. totalTokens is the
+// provider's own total, which may exceed inputTokens + outputTokens (e.g. thinking tokens).
+export type TokenUsage = {
+    readonly inputTokens: number
+    readonly outputTokens: number
+    readonly totalTokens: number
 }
 
 export type LlmResponse = {
     text: string
     model: string
-    usage?: LlmUsage
+    // Undefined when the provider reported no usable usage. Never guessed as zero.
+    usage?: TokenUsage
 }
 
 export type LlmProvider = {

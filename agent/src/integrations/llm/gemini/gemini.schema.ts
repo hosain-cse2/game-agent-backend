@@ -40,7 +40,19 @@ const candidateSchema = z.object({
     finishReason: z.string().optional(),
 })
 
-const tokenCount = z.number().int().nonnegative().optional()
+const tokenCount = z.number().int().nonnegative()
+
+// Usage is observational, so it must never reject a valid answer: if any of the
+// three counts is missing or invalid, the whole usage becomes unknown (undefined).
+// Other usage fields (thoughtsTokenCount, ...) are ignored.
+const usageMetadataSchema = z
+    .object({
+        promptTokenCount: tokenCount,
+        candidatesTokenCount: tokenCount,
+        totalTokenCount: tokenCount,
+    })
+    .optional()
+    .catch(undefined)
 
 export const geminiResponseSchema = z.object({
     candidates: z.array(candidateSchema).optional(),
@@ -50,13 +62,7 @@ export const geminiResponseSchema = z.object({
             blockReason: z.string().optional(),
         })
         .optional(),
-    usageMetadata: z
-        .object({
-            promptTokenCount: tokenCount,
-            candidatesTokenCount: tokenCount,
-            totalTokenCount: tokenCount,
-        })
-        .optional(),
+    usageMetadata: usageMetadataSchema,
     modelVersion: z.string().optional(),
 })
 
