@@ -2,7 +2,7 @@
 
 > A learning-first agentic AI backend for intelligent game discovery and personalized gaming assistance.
 
-**Status:** Early development | **Architecture:** Modular monolith + separate MCP server | **Language:** TypeScript
+**Status:** Stage 4C complete; Stage 4D (Context Engineering) next — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP server | **Language:** TypeScript
 
 ## 1. Project vision
 
@@ -12,7 +12,26 @@ The primary objective is to understand agentic AI architecture by building its f
 
 The initial target is a small end-to-end prototype within one week of focused learning. Advanced features are incremental goals, not prerequisites for the first release.
 
-## 2. Learning objectives
+## 2. Project status
+
+| Stage | Name                          | Status                |
+| ----- | ----------------------------- | --------------------- |
+| 1     | Project Foundation            | Completed             |
+| 2A    | Backend Chat API              | Completed             |
+| 2B    | Frontend Integration          | Completed             |
+| 3     | Direct LLM Integration        | Completed             |
+| 4A    | Multi-turn LLM Communication  | Completed             |
+| 4B    | Conversation State Management | Completed (in-memory) |
+| 4C    | Tokens and Token Accounting   | Completed             |
+| 4D    | Context Engineering           | **Next**              |
+
+**Implemented today:** a React chat UI (separate repository) talks to `POST /api/chat`, which answers multi-turn conversations with Gemini through a provider-independent `LlmProvider`. Conversation history and cumulative token usage are server-owned and kept **in memory**. Requests and LLM responses are validated at runtime, and failures map to safe, classified error responses.
+
+**Not implemented yet:** context management, retries, structured outputs, tools, the Agent Loop, MCP, persistence, memory, RAG, authentication and deployment. Stages 4E–13 are listed in the [roadmap](#10-learning-and-implementation-roadmap).
+
+## 3. Learning objectives and philosophy
+
+### Learning objectives
 
 - Direct LLM integration: prompts, messages, tokens, context windows and inference.
 - Structured outputs and runtime schema validation.
@@ -24,9 +43,17 @@ The initial target is a small end-to-end prototype within one week of focused le
 - Conversational UI integration and structured UI responses.
 - Reliability, testing, security, observability, deployment and CI/CD.
 
-Implement a small manual version of each core AI mechanism before introducing abstractions such as LangChain, LangGraph or Spring AI. Framework evaluation is a later learning exercise, not an initial dependency.
+### Learning philosophy
 
-## 3. Repository boundaries
+- **Theory before implementation.** Understand a concept before building it.
+- **One learning milestone at a time.** Finish, verify and document a stage before starting the next.
+- **Mechanisms before frameworks.** Implement a small manual version of each core agentic AI capability before introducing abstractions such as LangChain, LangGraph or Spring AI. Framework evaluation is a later learning exercise, not an initial dependency.
+- **Relate each milestone to framework abstractions,** so the manual version explains what the framework does.
+- **Deterministic application behavior around probabilistic LLM outputs.** The backend decides; the model proposes.
+- **KISS, YAGNI and SOLID.** Avoid premature abstractions and unnecessary infrastructure.
+- **Learn broadly, implement minimally.** Each stage separates essential learning objectives, a minimum implementation and optional enhancements. Covering a technique in theory is not a commitment to implement it.
+
+## 4. Repository boundaries
 
 GameAgent consists of two Git repositories:
 
@@ -37,56 +64,156 @@ GameAgent consists of two Git repositories:
 
 The frontend and backend must be independently releasable. The Agent application and MCP server live in the same backend repository but are intended to be independently runnable and deployable. Avoid additional microservices until there is a concrete need.
 
-## 4. Target architecture
+## 5. Architecture
+
+### 5.1 Current architecture (implemented after Stage 4C)
+
+```mermaid
+flowchart LR
+    UI["React frontend<br/>game-agent-frontend"] -->|"POST /api/chat<br/>HTTP JSON"| API
+
+    subgraph AGENT_APP["Agent application: agent/"]
+        API["Express app<br/>CORS, 32kb JSON limit"] --> ROUTE["Chat router + controller<br/>Zod request validation"]
+        ROUTE --> SVC["ChatService<br/>server-owned history<br/>per-conversation in-flight guard"]
+        SVC -->|"addTurnUsage()"| USAGE["Cumulative ConversationUsage<br/>pure function, no service"]
+        SVC -->|"messages + usage<br/>saved together"| STORE[("ConversationStore<br/>in-memory Map, frozen copies")]
+        SVC <-->|"LlmRequest: full history<br/>LlmResponse: text + TokenUsage"| PORT["LlmProvider<br/>provider-independent interface"]
+        GEM["GeminiProvider<br/>Zod response validation<br/>maps to LlmResponse + TokenUsage"] -.->|implements| PORT
+        SVC --> LOG["Usage log<br/>console.info, 8-char ID"]
+        ROUTE -.->|"ZodError, HttpError, LlmError"| ERR["Central error handler<br/>safe JSON errors"]
+    end
+
+    GEM -->|"HTTPS generateContent<br/>45s timeout"| GAPI["Google Gemini API"]
+```
+
+How to read it:
+
+- **One request:** the controller validates the body, then `ChatService` loads the conversation, guards it against concurrent requests (`409`), sends the full history to the `LlmProvider` and, only after a successful reply, saves the new messages and the updated `ConversationUsage` in one `update()`.
+- **Token usage** flows from Gemini's `usageMetadata` → `GeminiProvider` (validated, mapped to `TokenUsage`) → `ChatService` → `addTurnUsage()` → `ConversationStore`. It is logged, never returned to the client.
+- **Errors** from validation, the service or the provider are thrown and turned into safe JSON responses by the central error handler (the dotted arrow covers errors raised anywhere in the request).
+- **Composition root:** `index.ts` validates the environment, creates the `GeminiProvider` and the `ConversationStore` once and injects them into `createApp()`. It is the only file that knows Gemini is in use.
+
+### 5.2 Target architecture (not implemented)
 
 ```mermaid
 flowchart TD
-    UI[React frontend] -->|HTTP JSON; streaming later| API[Express API]
-    API --> CHAT[Chat service]
-    CHAT --> AGENT[Agent orchestration]
-    AGENT <-->|Messages and tool requests| LLM[LlmProvider → Gemini API]
-    AGENT --> VALID[Validation and execution policy]
-    VALID --> TOOLS[Tool registry / MCP client]
-    TOOLS <-->|MCP| MCP[Game MCP server]
-    MCP --> GAME[External game data API]
-    AGENT --> MEMORY[Memory service]
-    AGENT --> RAG[RAG service]
-    MEMORY --> DB[(Persistent storage)]
-    RAG --> VECTOR[(Vector storage)]
-    AGENT --> OUTPUT[Validated response]
-    OUTPUT --> API
+    UI["React conversational UI"] <-->|"HTTP JSON; SSE streaming later"| API["Express API"]
+    API --> ORCH["Agent orchestration<br/>Agent Loop, execution state, limits"]
+
+    subgraph CTX["Context engineering"]
+        COMPOSE["Context composition<br/>instructions, history, memory,<br/>retrieved knowledge, tool results"] --> PRIO["Prioritization + token budget"]
+        PRIO --> SELECT["Selection and trimming"]
+    end
+
+    ORCH -->|"every iteration"| COMPOSE
+    HIST[("Persistent conversation history")] --> COMPOSE
+    MEM["Personalized memory"] --> COMPOSE
+    RAG["RAG retrieval"] --> COMPOSE
+
+    SELECT -->|"inference request"| LLM["LlmProvider<br/>provider-independent"]
+    LLM <--> PROV["LLM provider API"]
+    LLM -->|"structured output"| POLICY["Structured output validation<br/>+ deterministic execution policy"]
+
+    POLICY -->|"invalid: bounded re-prompt"| ORCH
+    POLICY -->|"validated tool call"| TOOLS["Tool registry"]
+    TOOLS --> BIZ["Deterministic business operations<br/>e.g. watchlist"]
+    TOOLS --> MCPC["MCP client"]
+    MCPC <-->|MCP| MCPS["Game MCP server<br/>separate application"]
+    MCPS --> GAME["External game data API"]
+    TOOLS -->|"tool result"| ORCH
+
+    POLICY -->|"final answer"| RESP["Validated response builder<br/>UI blocks, game cards"]
+    RESP --> API
+
+    BIZ --> DB[("Persistent storage<br/>proposed: PostgreSQL")]
+    HIST --> DB
+    MEM --> DB
+    RAG --> EMB["Embeddings"]
+    RAG --> VEC[("Vector storage<br/>proposed: pgvector")]
+
+    subgraph CROSS["Cross-cutting, applied to every component"]
+        REL["Reliability"]
+        SEC["Security"]
+        OBS["Observability"]
+        TEST["Testing"]
+        CICD["Deployment + CI/CD"]
+    end
 ```
 
-This diagram describes the target architecture, not the current implementation. The backend controls execution; the LLM proposes responses and tool calls. MCP is a protocol for accessing capabilities, not the agent itself.
+This diagram shows **responsibilities**, not the current implementation and not a list of folders or services to create. The **Agent Loop** is the cycle `orchestration → context composition → LLM → validation → tool execution → tool result → orchestration`: every tool result goes back through context composition before the next inference request, and the loop ends with a validated final answer or when an execution limit is reached. The backend controls execution; the LLM only proposes responses and tool calls. MCP is a protocol for accessing capabilities, not the agent itself.
 
-## 5. Technology stack
+### 5.3 Architectural decisions
 
-| Area                 | Choice / direction                                                                                              |
-| -------------------- | --------------------------------------------------------------------------------------------------------------- |
-| Runtime and language | Node.js, TypeScript                                                                                             |
-| HTTP API             | Express                                                                                                         |
-| LLM                  | Google Gemini API (`generateContent`) via native `fetch`, behind a provider-independent `LlmProvider` interface |
-| Runtime validation   | Zod (environment configuration, request bodies and Gemini responses)                                            |
-| CORS                 | `cors` middleware, origin from `CORS_ORIGIN`                                                                    |
-| MCP                  | Official TypeScript MCP SDK (planned)                                                                           |
-| Persistence          | PostgreSQL proposed; finalize when needed                                                                       |
-| Vector storage       | pgvector proposed; finalize with RAG implementation                                                             |
-| Embeddings           | Provider/model to be selected separately                                                                        |
-| Game data            | Real external game API; provider not yet selected                                                               |
-| Quality              | ESLint, type-aware linting, Prettier, TypeScript                                                                |
-| Testing              | Node's built-in `node:test`, run through `tsx`                                                                  |
-| Infrastructure       | Docker and GitHub Actions planned; deployment target undecided                                                  |
+**Confirmed** (in force now):
+
+- Two separate Git repositories: frontend and backend.
+- The Agent application is a **modular monolith**; the MCP server will be a separately runnable and deployable application inside the backend repository.
+- **Provider-independent LLM integration:** features depend on `LlmProvider` and provider-independent types (`LlmMessage`, `LlmResponse`, `TokenUsage`), never on Gemini directly.
+- **Manual implementation before AI framework adoption.**
+- **Functional-first architecture with explicit dependency injection:** factory functions and closures, dependencies passed in manually (no DI framework), one composition root (`index.ts`). Classes only where they add something, such as `LlmError` and `HttpError` for `instanceof` checks.
+- **KISS, YAGNI and SOLID.** New modules are created only when an implementation requires them.
+
+**Proposed** (not decided; finalize when the stage needs them): PostgreSQL for persistence, pgvector for vector storage, the embedding provider, the external game data provider, the MCP transport (stdio vs. Streamable HTTP), SSE streaming, Docker and the deployment target. See [Technology stack](#6-technology-stack).
+
+### 5.4 Target Agent responsibilities
+
+These are architectural responsibilities, **not mandatory future folders**. A responsibility gets its own module only when an implementation justifies it; until then it stays in the module that already owns it (for example, conversation state currently lives in `features/chat`).
+
+| Responsibility (possible module) | Responsibility                                                  |
+| -------------------------------- | --------------------------------------------------------------- |
+| `features/chat`                  | Chat routes, controller, service and request/response contracts |
+| `features/agent`                 | Agent Loop, orchestration, prompts and execution state          |
+| `features/conversations`         | Conversation persistence and history                            |
+| `features/watchlist`             | Deterministic watchlist operations                              |
+| `features/users`                 | Identity and user ownership when introduced                     |
+| `features/memory`                | Persistent user preferences and relevant context                |
+| `features/rag`                   | Document ingestion, retrieval and context augmentation          |
+| `integrations/llm`               | Provider-specific LLM communication                             |
+| `integrations/mcp`               | MCP client, discovery and tool invocation                       |
+| `integrations/embeddings`        | Embedding provider integration                                  |
+| `core/validation`                | Shared validation utilities and execution safeguards            |
+| `core/errors`                    | Application errors and error handling                           |
+| `core/reliability`               | Timeouts, bounded retries and fallbacks                         |
+| `core/logging`                   | Structured logging and diagnostics                              |
+| `config`                         | Validated environment configuration                             |
+| `database`                       | Database connections and migrations when introduced             |
+
+Keep feature-specific schemas and business logic within their owning feature.
+
+### 5.5 Target MCP server
+
+A separate Node.js application exposing game capabilities, initially such as `search_games`, `get_game_details` and `get_upcoming_releases`. These names are proposed, not implemented contracts.
+
+The MCP server owns game-provider integration and tool input/output validation. It does not own LLM orchestration, conversation history or personalized memory. Choose the transport when implementing MCP: stdio is useful for local learning; Streamable HTTP is a candidate for independent network deployment.
+
+## 6. Technology stack
+
+| Area                 | Choice / direction                                                                                              | Status                         |
+| -------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| Runtime and language | Node.js (22.9+), TypeScript                                                                                     | In use                         |
+| HTTP API             | Express 5                                                                                                       | In use                         |
+| LLM                  | Google Gemini API (`generateContent`) via native `fetch`, behind a provider-independent `LlmProvider` interface | In use (provider replaceable)  |
+| Runtime validation   | Zod (environment configuration, request bodies and Gemini responses)                                            | In use                         |
+| CORS                 | `cors` middleware, origin from `CORS_ORIGIN`                                                                    | In use                         |
+| Quality              | ESLint, type-aware linting, Prettier, TypeScript                                                                | In use                         |
+| Testing              | Node's built-in `node:test`, run through `tsx`                                                                  | In use                         |
+| MCP                  | Official TypeScript MCP SDK                                                                                     | Planned                        |
+| Persistence          | PostgreSQL                                                                                                      | Proposed; finalize when needed |
+| Vector storage       | pgvector                                                                                                        | Proposed; finalize with RAG    |
+| Embeddings           | Provider/model to be selected separately                                                                        | Undecided                      |
+| Game data            | Real external game API                                                                                          | Provider not yet selected      |
+| Infrastructure       | Docker and GitHub Actions; deployment target undecided                                                          | Planned                        |
 
 Gemini is the current provider, not a permanent choice: features depend only on `LlmProvider`, so another provider can replace it by implementing that interface and changing one line in `index.ts`. Do not assume an AI coding-assistant subscription provides application API credits; application credentials and billing are separate. Keep provider credentials exclusively on the backend.
 
-## 6. Current repository structure
+## 7. Current repository structure
 
 ```text
 game-agent-backend/
 ├── .githooks/
 │   └── pre-push                  # Runs lint and format checks before every push
 ├── .github/
-│   └── workflows/
+│   └── workflows/                # Empty: no CI workflows yet
 ├── agent/
 │   ├── src/
 │   │   ├── config/
@@ -100,7 +227,7 @@ game-agent-backend/
 │   │   │   └── chat/
 │   │   │       ├── chat.routes.ts      # createChatRouter(chatService): POST /api/chat
 │   │   │       ├── chat.controller.ts  # createPostChat(chatService): validates, replies
-│   │   │       ├── chat.service.ts     # createChatService(): history, LLM call, in-flight guard
+│   │   │       ├── chat.service.ts     # createChatService(): history, LLM call, in-flight guard, usage
 │   │   │       ├── chat.service.test.ts
 │   │   │       ├── conversation.store.ts  # createConversationStore(): in-memory Map
 │   │   │       ├── conversation.store.test.ts
@@ -110,7 +237,7 @@ game-agent-backend/
 │   │   │       └── chat.types.ts       # Request and response types
 │   │   ├── integrations/
 │   │   │   └── llm/
-│   │   │       ├── llm.types.ts        # Provider-independent contracts (LlmProvider, ...)
+│   │   │       ├── llm.types.ts        # Provider-independent contracts (LlmProvider, TokenUsage, ...)
 │   │   │       ├── llm.errors.ts       # LlmError: sanitized, classified LLM failures
 │   │   │       └── gemini/
 │   │   │           ├── gemini.provider.ts       # createGeminiProvider(): LlmProvider
@@ -118,7 +245,7 @@ game-agent-backend/
 │   │   │           └── gemini.schema.ts         # Gemini request types, Zod response schema
 │   │   ├── app.ts                # createApp(config): middleware, routes, error handling
 │   │   ├── app.test.ts           # HTTP tests for the API
-│   │   └── index.ts              # Composition root: config, provider, server
+│   │   └── index.ts              # Composition root: config, provider, store, server
 │   ├── experiments/              # Local learning scripts; ignored by Git, ESLint and Prettier
 │   ├── .env.example
 │   ├── .prettierignore
@@ -128,28 +255,21 @@ game-agent-backend/
 │   ├── package-lock.json
 │   ├── tsconfig.json             # Used by type checking, linting and tests
 │   └── tsconfig.build.json       # Production build; excludes test files
-├── docs/
-├── infrastructure/
-├── mcp-server/
+├── docs/                         # Placeholder
+├── infrastructure/               # Placeholder
+├── mcp-server/                   # Placeholder: MCP server not implemented yet
 ├── .gitignore
 └── README.md
 ```
 
-Implemented: validated environment configuration, CORS, centralized error handling, `GET /health` and `POST /api/chat` answered by the Gemini API through the `LlmProvider` abstraction, with multi-turn conversations kept in memory. The MCP server and all other target modules below are still placeholders. Do not treat planned modules as implemented.
+Implemented: validated environment configuration, CORS, centralized error handling, `GET /health` and `POST /api/chat` answered by the Gemini API through the `LlmProvider` abstraction, with multi-turn conversations and cumulative token accounting kept in memory. The MCP server and all other target responsibilities are still placeholders. Do not treat planned modules as implemented.
+
+## 8. Implementation details
 
 ### LLM integration
 
-```text
-index.ts → createApp() → createChatRouter() → createPostChat() → createChatService() ─→ LlmProvider
-   │                                                                     │                  ▲
-   │                                                                     └→ ConversationStore
-   ├─ createGeminiProvider() ───────────────────────────────────────────────────────────────┘
-   └─ createConversationStore()   (both created once in index.ts and injected)
-```
-
-- **Functional-first architecture.** Components are created by factory functions, and dependencies are passed in manually (no DI framework) and kept in closures. Classes are used only where they add something, such as `LlmError` and `HttpError` for `instanceof` checks.
-- **Dependency inversion.** `features/chat` depends on the `LlmProvider` type only. `index.ts` is the composition root and the only file that knows Gemini is in use. Tests pass a fake provider.
 - **Current behavior.** One LLM request per user message, containing a fixed GameAgent system prompt and the **whole conversation so far** plus the new message, with `temperature: 1`, `maxOutputTokens: 1024`, a 45-second timeout covering the whole exchange, no retries and no streaming.
+- **Dependency inversion.** `features/chat` depends on the `LlmProvider` type only. Tests pass a fake provider.
 - **The provider is stateless.** `LlmProvider.generate()` receives the full ordered message list on every call and knows nothing about conversation IDs or storage.
 - **Gemini responses are untrusted.** The provider checks the HTTP status, then validates the body with Zod (`safeParse`), takes the first candidate, requires `finishReason: STOP`, removes thought parts and rejects empty text. Token usage is mapped to the provider-independent `TokenUsage` (see [Token accounting](#token-accounting)); `modelVersion` falls back to the configured model.
 - **Failures** become an `LlmError` carrying only sanitized diagnostics (kind, upstream status, retryable flag, provider reason code). Raw provider messages and response bodies are never stored, logged or returned.
@@ -161,11 +281,11 @@ The backend owns conversation history. The client sends only its latest message 
 - **Store.** `createConversationStore()` keeps conversations (`{ id, messages, usage }`, oldest message first) in a `Map` inside a closure. One store is created in `index.ts` and lives as long as the process; tests create their own. Stored conversations are frozen copies, so callers can't change history by accident.
 - **Turns are saved only after success.** The service sends the stored history plus the new user message to the LLM, and saves the user message and the reply together only when the LLM call succeeds. A failed call changes nothing, and a failed first message creates no conversation.
 - **Concurrent requests.** While a conversation waits for a reply, another message to it gets `409`. Different conversations run concurrently. The guard is a `Set` in the service and is always released (`try`/`finally`).
-- **Temporary limitations (learning stage).** Conversations live in memory only: they are lost when the backend restarts, are not shared between processes, and the concurrency guard covers a single process. History grows without limit and is sent in full every time (no token budget, truncation or summarization yet). There is no authentication, so anyone who knows a conversation ID can continue that conversation.
+- **Temporary limitations (learning stage).** Conversations live in memory only: they are lost when the backend restarts, are not shared between processes, and the concurrency guard covers a single process. History grows without limit and is sent in full every time (no token budget, truncation or summarization yet; this is Stage 4D). There is no authentication, so anyone who knows a conversation ID can continue that conversation.
 
 ### Token accounting
 
-Observational token accounting, added in Stage 4C.4. It is not billing data and has no effect on behavior: nothing is trimmed, limited or priced yet.
+Observational token accounting, added in Stage 4C. It is not billing data and has no effect on behavior: nothing is trimmed, limited or priced yet.
 
 - **Per inference.** `LlmResponse.usage` is an optional `TokenUsage` (`inputTokens`, `outputTokens`, `totalTokens`). The Gemini provider maps `promptTokenCount → inputTokens`, `candidatesTokenCount → outputTokens` and `totalTokenCount → totalTokens`. No Gemini field names leave `integrations/llm/gemini`.
 - **The provider's total is kept as reported.** It is never computed as `inputTokens + outputTokens`: Gemini's total also includes other categories, such as thinking tokens (`thoughtsTokenCount`), so it can be larger.
@@ -187,36 +307,7 @@ Verified for the configured model `gemini-3.5-flash-lite` (version `3.5-flash-li
 
 Model capacity is the most the model can accept or produce. `maxOutputTokens` is our own, much lower cap per reply, chosen to keep answers short and costs bounded; a reply that reaches it ends with `finishReason: MAX_TOKENS` and is rejected as incomplete (`502`). The model also supports thinking, and thinking tokens count towards the reported total. Limits differ between models and versions: re-check them when `GEMINI_MODEL` changes.
 
-### Target Agent modules
-
-| Module                    | Responsibility                                                  |
-| ------------------------- | --------------------------------------------------------------- |
-| `features/chat`           | Chat routes, controller, service and request/response contracts |
-| `features/agent`          | Agent Loop, orchestration, prompts and execution state          |
-| `features/conversations`  | Conversation persistence and history                            |
-| `features/watchlist`      | Deterministic watchlist operations                              |
-| `features/users`          | Identity and user ownership when introduced                     |
-| `features/memory`         | Persistent user preferences and relevant context                |
-| `features/rag`            | Document ingestion, retrieval and context augmentation          |
-| `integrations/llm`        | Provider-specific LLM communication                             |
-| `integrations/mcp`        | MCP client, discovery and tool invocation                       |
-| `integrations/embeddings` | Embedding provider integration                                  |
-| `core/validation`         | Shared validation utilities and execution safeguards            |
-| `core/errors`             | Application errors and error handling                           |
-| `core/reliability`        | Timeouts, bounded retries and fallbacks                         |
-| `core/logging`            | Structured logging and diagnostics                              |
-| `config`                  | Validated environment configuration                             |
-| `database`                | Database connections and migrations when introduced             |
-
-Keep feature-specific schemas and business logic within their owning feature. Create modules only when implementing them.
-
-### Target MCP server
-
-A separate Node.js application exposing game capabilities, initially such as `search_games`, `get_game_details` and `get_upcoming_releases`. These names are proposed, not implemented contracts.
-
-The MCP server owns game-provider integration and tool input/output validation. It does not own LLM orchestration, conversation history or personalized memory. Choose the transport when implementing MCP: stdio is useful for local learning; Streamable HTTP is a candidate for independent network deployment.
-
-## 7. Reliability and deterministic behavior
+## 9. Reliability and deterministic behavior
 
 The LLM is a probabilistic component. Never assume that valid-looking model output is factually correct, authorized or safe to execute.
 
@@ -229,39 +320,130 @@ The LLM is a probabilistic component. Never assume that valid-looking model outp
 - Keep secrets out of logs, prompts, source control and frontend responses.
 - Use deterministic application logic for watchlist changes and ownership checks; never rely solely on model decisions.
 
+### Inference reliability: implemented vs. planned
+
+| Mechanism                                                                                        | Status                |
+| ------------------------------------------------------------------------------------------------ | --------------------- |
+| 45-second timeout covering connect, wait and body read                                           | Implemented (Stage 3) |
+| Failure classification (`timeout`, `network`, `http`, `invalid_response`, `incomplete`, `empty`) | Implemented (Stage 3) |
+| Transient vs. permanent flag (`retryable`) and mapping to `503`/`504` vs. `502`                  | Implemented (Stage 3) |
+| Strict response validation; incomplete or empty answers rejected, never shown truncated          | Implemented (Stage 3) |
+| Bounded retries with backoff for transient failures                                              | Planned (Stage 4E)    |
+| Fallback strategies (for example another model or a graceful degraded answer)                    | Planned (Stage 4E)    |
+
 ### Future considerations (documented, not implemented)
 
 **Validation failures are not all client errors.** The error handler maps every `ZodError` to `400`, which is correct only for request validation. A failure validating LLM output, tool arguments or external API responses is not the client's fault and must not become `400`: handle it inside the agent (re-prompt, bounded retry, fallback) or report it as a server-side or upstream error. The Gemini provider already follows this rule: it validates with `safeParse` and throws `LlmError`, which maps to `502`/`503`/`504`. Apply the same rule to tool arguments and game APIs when they are introduced.
 
-**Production logging needs redaction.** `LlmError` failures are logged as sanitized diagnostics only. Other unexpected errors are still logged with `console.error(err)`, which prints the whole error object; errors from HTTP clients and provider SDKs can include request headers, API keys, prompts and user messages. Before production, introduce structured logging with redaction of sensitive fields (for example `authorization`, `x-api-key`, cookies and provider credentials), and decide deliberately whether user message content may be logged at all.
+**Production logging needs redaction.** `LlmError` failures are logged as sanitized diagnostics only, and the usage log contains only a shortened conversation ID. Other unexpected errors are still logged with `console.error(err)`, which prints the whole error object; errors from HTTP clients and provider SDKs can include request headers, API keys, prompts and user messages. Before production, introduce structured logging with redaction of sensitive fields (for example `authorization`, `x-api-key`, cookies and provider credentials), and decide deliberately whether user message content may be logged at all.
 
-## 8. Implementation roadmap
+## 10. Learning and implementation roadmap
 
-| Stage | Deliverable                                                                                                                             | Status                                                 |
-| ----- | --------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| 1     | Express, TypeScript, linting, formatting, health endpoint                                                                               | Done                                                   |
-| 2     | Environment validation, error handling, frontend/backend chat round trip                                                                | Done (2A backend, 2B frontend)                         |
-| 3     | Direct single-turn LLM integration (Gemini API behind `LlmProvider`)                                                                    | Done                                                   |
-| 4     | **Conversation State and Context Management** (4A–4F below)                                                                             | In progress                                            |
-| 4A    | Multi-turn LLM communication: the full ordered history is sent to the stateless `LlmProvider`                                           | Backend done; frontend integration pending             |
-| 4B    | Conversation state and persistence: server-owned history keyed by `conversationId`, in-memory store, per-conversation concurrency guard | Backend done (in memory); frontend integration pending |
-| 4C    | Tokens and context windows: provider-independent token accounting, cumulative per-conversation usage, verified model limits             | Done (backend)                                         |
-| 4D    | Context engineering                                                                                                                     | Planned                                                |
-| 4E    | Reliability and deterministic control                                                                                                   | Planned                                                |
-| 4F    | Framework comparison and verification                                                                                                   | Planned                                                |
-| 5     | Structured outputs and deterministic validation, with error handling and bounded retries                                                | Planned                                                |
-| 6     | Manual tool calling with a small tool registry                                                                                          | Planned                                                |
-| 7     | Manual Agent Loop with termination and execution limits                                                                                 | Planned                                                |
-| 8     | Separate MCP server, discovery and real game data                                                                                       | Planned                                                |
-| 9     | Persistent storage, watchlist, durable conversation history and user memory                                                             | Planned                                                |
-| 10    | One minimal RAG ingestion and retrieval flow                                                                                            | Planned                                                |
-| 11    | Personalized agent combining tools, memory and RAG                                                                                      | Planned                                                |
-| 12    | Testing, Docker, CI/CD and deployment hardening                                                                                         | Planned; test incrementally throughout                 |
-| 13    | Compare/refactor using AI frameworks                                                                                                    | Later                                                  |
+Stage numbers are stable. Each planned stage lists **learning objectives** (theory to understand), a **minimum deliverable** (what we commit to build) and **optional** enhancements (only if justified). The exact scope of a stage is confirmed when it begins.
 
-The first milestone, `React → POST /api/chat → Express → JSON response → React`, is complete. Stage 3 replaced the temporary echo with Gemini-generated text without changing the API contract. Stages 4A + 4B add multi-turn conversations on the backend; the response gained a `conversationId` field. Real game data arrives with the MCP server.
+### Phase I — Application and LLM Fundamentals
 
-## 9. API and frontend coordination
+| Stage | Name                   | Status    |
+| ----- | ---------------------- | --------- |
+| 1     | Project Foundation     | Completed |
+| 2A    | Backend Chat API       | Completed |
+| 2B    | Frontend Integration   | Completed |
+| 3     | Direct LLM Integration | Completed |
+
+- **1 — Project Foundation.** Delivered: Express + TypeScript project, type-aware ESLint, Prettier, pre-push hook, `GET /health`. Learned: project setup, quality tooling, strict TypeScript.
+- **2A — Backend Chat API.** Delivered: validated environment configuration, CORS, centralized error handling, `POST /api/chat` with Zod request validation and a stable error shape. Learned: API contracts, runtime validation at system boundaries.
+- **2B — Frontend Integration.** Delivered (frontend repository): the React chat UI calls `POST /api/chat` and shows replies and errors. Learned: frontend/backend contract coordination.
+- **3 — Direct LLM Integration.** Delivered: Gemini `generateContent` via native `fetch` behind `LlmProvider`, Zod response validation, classified `LlmError`, 45-second timeout. Learned: prompts, system instructions, inference parameters, treating LLM responses as untrusted data.
+
+### Phase II — Conversation and Context Management
+
+| Stage | Name                                  | Status    |
+| ----- | ------------------------------------- | --------- |
+| 4A    | Multi-turn LLM Communication          | Completed |
+| 4B    | Conversation State Management         | Completed |
+| 4C    | Tokens and Token Accounting           | Completed |
+| 4D    | Context Engineering                   | Next      |
+| 4E    | Inference Reliability                 | Planned   |
+| 4F    | Verification and Framework Comparison | Planned   |
+
+- **4A — Multi-turn LLM Communication.** Delivered: the full ordered history is sent to the stateless `LlmProvider` on every call; the frontend continues conversations. Learned: LLM statelessness, message roles, history replay.
+- **4B — Conversation State Management (in-memory).** Delivered: server-owned history keyed by `conversationId`, in-memory `ConversationStore` with frozen copies, `404` for unknown IDs, per-conversation in-flight guard (`409`); the frontend sends `conversationId` back. Durable persistence is Stage 9.
+- **4C — Tokens and Token Accounting.** Delivered: provider-independent `TokenUsage`, cumulative per-conversation `ConversationUsage`, usage logging with a shortened ID, verified model limits. Learned: tokenization, context windows, cumulative token growth, model capacity vs. application limits.
+- **4D — Context Engineering (next).**
+  - Learning objectives: context engineering fundamentals; context composition and prioritization; context windows vs. application token budgets; sliding windows; message trimming; summarization strategies; context selection.
+  - Minimum deliverable: one context management strategy in the backend, chosen at the start of 4D, with tests and verification.
+  - Optional: additional strategies (for example summarization) only if the first one proves insufficient.
+- **4E — Inference Reliability.**
+  - Learning objectives: timeouts, failure classification, transient vs. permanent failures, bounded retries, backoff, fallback strategies.
+  - Already implemented: timeouts, classification and the `retryable` flag (see [Inference reliability](#inference-reliability-implemented-vs-planned)).
+  - Minimum deliverable: bounded retries with backoff for transient LLM failures.
+  - Optional: a fallback strategy.
+- **4F — Verification and Framework Comparison.**
+  - Learning objectives: map the manual implementation (messages, provider, state, token usage, context management, retries) to LangChain and LangGraph concepts.
+  - Minimum deliverable: a written comparison and an end-to-end verification of Phase II. No framework is added to the application.
+
+### Phase III — From Chatbot to AI Agent
+
+| Stage | Name                                            | Status  |
+| ----- | ----------------------------------------------- | ------- |
+| 5     | Structured Outputs and Deterministic Validation | Planned |
+| 6     | Manual Tool Calling                             | Planned |
+| 7     | Agent Loop and Orchestration                    | Planned |
+| 8     | MCP Integration and Real Game Data              | Planned |
+
+- **5 — Structured Outputs and Deterministic Validation.**
+  - Learning objectives: probabilistic vs. deterministic behavior; structured outputs; JSON schemas; constrained generation; runtime schema validation; deterministic business rules; invalid-output recovery; error handling and bounded re-prompting.
+  - Minimum deliverable: one structured response validated at runtime, with a bounded recovery path for invalid output.
+- **6 — Manual Tool Calling.**
+  - Learning objectives: tool definitions, tool registry, tool selection, tool argument validation, deterministic tool execution, returning tool results to the LLM.
+  - Minimum deliverable: a small allowlisted registry with one or two validated tools and one tool round trip.
+- **7 — Agent Loop and Orchestration.**
+  - Learning objectives: manual Agent Loop (`LLM → tool request → validation → execution → tool result → LLM`), execution state, termination conditions, maximum iterations, execution time and tool-call limits, failure handling.
+  - Minimum deliverable: a bounded manual loop that feeds tool results back through context composition.
+- **8 — MCP Integration and Real Game Data.**
+  - Learning objectives: MCP architecture and protocol, MCP client and server, tool discovery, tool invocation, transport selection.
+  - Minimum deliverable: the separate MCP server application with real external game data, used by the agent through an MCP client.
+
+### Phase IV — Memory, Knowledge and Personalization
+
+| Stage | Name                                 | Status  |
+| ----- | ------------------------------------ | ------- |
+| 9     | Persistence and Memory               | Planned |
+| 10    | Retrieval-Augmented Generation (RAG) | Planned |
+| 11    | Personalized AI Agent                | Planned |
+
+- **9 — Persistence and Memory.**
+  - Learning objectives: persistent storage, durable conversation history, watchlist operations, user preferences, persistent memory, memory retrieval and context injection, user identity and ownership where needed.
+  - Minimum deliverable: durable conversations and watchlist, and minimal persistent preferences injected into context.
+- **10 — Retrieval-Augmented Generation (RAG).**
+  - Learning objectives: document ingestion, chunking, embeddings, vector storage, semantic search, retrieval, context augmentation.
+  - Minimum deliverable: one minimal end-to-end manual RAG flow.
+- **11 — Personalized AI Agent.**
+  - Learning objectives: combining tools, conversation history, memory and RAG.
+  - Minimum deliverable: personalized game recommendations as structured responses, validated response blocks and game cards in the conversational UI, and deterministic watchlist operations.
+
+### Phase V — Production Readiness and AI Frameworks
+
+| Stage | Name                                    | Status  |
+| ----- | --------------------------------------- | ------- |
+| 12    | Production Readiness                    | Planned |
+| 13    | AI Framework Integration and Evaluation | Later   |
+
+- **12 — Production Readiness.** Authentication and authorization, security and governance, prompt injection safeguards, structured logging and redaction, observability and tracing, token and cost monitoring, production reliability, testing, Docker, CI/CD and deployment. Testing, security and reliability are addressed **incrementally in every stage**; Stage 12 completes and hardens them system-wide.
+- **13 — AI Framework Integration and Evaluation.** Compare the manual architecture with LangChain and LangGraph, incrementally refactor selected components with them, and evaluate the advantages and disadvantages of framework abstractions. Explore Spring AI as a Java/Kotlin alternative and compare enterprise agent platforms such as OpenAI Frontier and Salesforce Agentforce. These are evaluation topics, not committed production dependencies.
+
+### Who handles what
+
+| Concern                                                   | Stage | Not covered there                    |
+| --------------------------------------------------------- | ----- | ------------------------------------ |
+| Inference request failures: timeouts, retries, fallbacks  | 4E    | Bad content in a successful response |
+| Invalid or unexpected LLM-generated output                | 5     | Transport and provider failures      |
+| Agent execution failures, orchestration and termination   | 7     | Single-request reliability           |
+| System-wide production readiness                          | 12    | Building features for the first time |
+| Conceptual framework comparison (no framework in the app) | 4F    | Adding framework dependencies        |
+| Practical framework integration and evaluation            | 13    | —                                    |
+
+## 11. API and frontend coordination
 
 ### `GET /health`
 
@@ -331,13 +513,13 @@ Every error uses the same shape. `details` appears only for validation errors. I
 
 CORS allows only the origin in `CORS_ORIGIN`, for `GET` and `POST`. Start with ordinary JSON; introduce SSE streaming only after the basic flow works.
 
-The backend should eventually return validated, discriminated response blocks (for example, text and game lists) with stable identifiers and structured game metadata. The frontend renders these using known components, not arbitrary model-generated HTML or executable code.
+The frontend currently renders `content` as Markdown with `react-markdown`, without raw HTML, so model output never becomes live HTML. The target is for the backend to return validated, discriminated response blocks (for example, text and game lists) with stable identifiers and structured game metadata, which the frontend renders with known components, never arbitrary model-generated HTML or executable code.
 
 Define request/response schemas jointly with the frontend before implementation. Authentication, pagination and streaming contracts should be introduced deliberately, not assumed to exist.
 
-## 10. Local development
+## 12. Local development
 
-Requires Node.js 22 or later, which loads `.env` files natively (no `dotenv`).
+Requires Node.js 22.9 or later: the npm scripts load `.env` natively with `--env-file-if-exists` (no `dotenv`).
 
 ```bash
 cd agent
@@ -366,15 +548,15 @@ The API runs at <http://localhost:8000>. The server refuses to start, and lists 
 | `npm run format`       | Format files with Prettier          |
 | `npm run format:check` | Check formatting                    |
 
-The pre-push hook in `.githooks/` runs lint and the format check. Enable it once per clone with `git config core.hooksPath .githooks`.
+The pre-push hook in `.githooks/` runs lint and the format check. Enable it once per clone with `git config core.hooksPath .githooks`. There are no CI workflows yet.
 
-Automated tests never call the real Gemini API and need no credentials: the provider tests mock `fetch`, and all other tests use a fake `LlmProvider`.
+Automated tests never call the real Gemini API and need no credentials: the Gemini provider tests mock `fetch`; the chat service and HTTP tests use a fake `LlmProvider` (and a silent fake logger); the store, usage and environment tests need no LLM at all.
 
 `agent/experiments/` holds local learning scripts (such as the original Gemini experiment). It is ignored by Git, ESLint and Prettier and is not part of the application.
 
 Never commit `.env` or local Claude settings containing private information. Document every new variable in `.env.example`.
 
-## 11. Instructions for AI-assisted development
+## 13. Instructions for AI-assisted development
 
 Claude Code and other coding assistants should:
 
@@ -387,6 +569,6 @@ Claude Code and other coding assistants should:
 - Keep frontend and backend contracts synchronized; do not silently change the other repository.
 - Update documentation and roadmap status when a milestone is completed. Distinguish implemented behavior from proposed behavior.
 
-## 12. Initial scope and non-goals
+## 14. Initial scope and non-goals
 
 Prioritize a useful, small gaming assistant with real data, a simple chat experience, watchlist, minimal persistent memory and one RAG example. Price-drop and release alerts are later features. Avoid general-purpose assistant functionality, autonomous purchases, complex multi-agent systems and unnecessary infrastructure during the initial learning phase.
