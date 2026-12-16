@@ -1,6 +1,6 @@
 import type { LlmMessage } from '../../integrations/llm/llm.types'
 import type { ContextConfig } from './context.config'
-import { effectiveInputBudget } from './context.config'
+import { calculateEffectiveInputBudget } from './context.config'
 import { estimateMessageTokens, estimateTextTokens } from './token.estimator'
 
 export type ContextSelectionInput = {
@@ -63,12 +63,12 @@ export const selectContext = ({
     config,
 }: ContextSelectionInput): ContextSelection => {
     assertCompleteTurns(history)
-    const effectiveBudget = effectiveInputBudget(config)
+    const effectiveInputBudget = calculateEffectiveInputBudget(config)
 
     const mandatoryTokens =
         (systemPrompt === undefined ? 0 : checked(estimateTextTokens(systemPrompt, config))) +
         checked(estimateMessageTokens(userMessage, config))
-    if (mandatoryTokens > effectiveBudget) {
+    if (mandatoryTokens > effectiveInputBudget) {
         return { fits: false, estimatedMandatoryTokens: mandatoryTokens }
     }
 
@@ -79,7 +79,7 @@ export const selectContext = ({
         const turnTokens =
             checked(estimateMessageTokens(history[start - 2], config)) +
             checked(estimateMessageTokens(history[start - 1], config))
-        if (usedTokens + turnTokens > effectiveBudget) {
+        if (usedTokens + turnTokens > effectiveInputBudget) {
             break
         }
         usedTokens += turnTokens
