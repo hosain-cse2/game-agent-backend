@@ -11,9 +11,18 @@ import type {
     TokenUsage,
 } from '../../integrations/llm/llm.types'
 import type { Logger } from './chat.service'
-import { createChatService, MAX_OUTPUT_TOKENS, SYSTEM_PROMPT, TEMPERATURE } from './chat.service'
+import {
+    createChatService,
+    MAX_OUTPUT_TOKENS,
+    MESSAGE_TOO_LONG,
+    SYSTEM_PROMPT,
+    TEMPERATURE,
+} from './chat.service'
+import type { ContextConfig } from './context.config'
+import { DEFAULT_CONTEXT_CONFIG } from './context.config'
 import { createConversationStore } from './conversation.store'
 import { EMPTY_CONVERSATION_USAGE } from './conversation.usage'
+import { estimateTextTokens } from './token.estimator'
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const UNKNOWN_ID = '550e8400-e29b-41d4-a716-446655440000'
@@ -41,7 +50,8 @@ const deferred = () => {
 
 // A fake LLM: records every request and answers with whatever `next` returns.
 // A fake logger records every log call instead of printing it.
-const setup = () => {
+// Without `context`, the service uses DEFAULT_CONTEXT_CONFIG.
+const setup = (context?: ContextConfig) => {
     const requests: LlmRequest[] = []
     let next = (): Promise<LlmResponse> => Promise.resolve(reply('Reply'))
     const llm: LlmProvider = {
@@ -53,7 +63,7 @@ const setup = () => {
     const logs: unknown[][] = []
     const logger: Logger = { info: (...args: unknown[]) => void logs.push(args) }
     const conversations = createConversationStore()
-    const chat = createChatService({ llm, conversations, logger })
+    const chat = createChatService({ llm, conversations, logger, context })
 
     return {
         chat,
@@ -358,6 +368,9 @@ describe('createChatService', () => {
             replyWith('Another secret')
             await chat.sendMessage({ conversationId, message: 'Second secret' })
             const shortId = conversationId.slice(0, 8)
+            // Default estimation: ceil(length / 3) + 4 per message, plus the system prompt.
+            const systemTokens = estimateTextTokens(SYSTEM_PROMPT, DEFAULT_CONTEXT_CONFIG)
+            const budgets = { effectiveInputBudget: 7372, inputTokenBudget: 8192 }
 
             assert.deepEqual(logs, [
                 [
@@ -371,6 +384,14 @@ describe('createChatService', () => {
                             reportedTurns: 1,
                             unreportedTurns: 0,
                         },
+                        context: {
+                            estimatedInputTokens: systemTokens + 9, // 'Secret question'
+                            actualInputTokens: 12,
+                            ...budgets,
+                            includedTurns: 0,
+                            excludedTurns: 0,
+                            actualExceededInputBudget: false,
+                        },
                     },
                 ],
                 [
@@ -383,6 +404,15 @@ describe('createChatService', () => {
                             ...tokens(12, 4, 30),
                             reportedTurns: 1,
                             unreportedTurns: 1,
+                        },
+                        context: {
+                            // Turn 1 (9 + 8 for 'Secret reply') + 'Second secret' (9).
+                            estimatedInputTokens: systemTokens + 9 + 8 + 9,
+                            actualInputTokens: 'unreported',
+                            ...budgets,
+                            includedTurns: 1,
+                            excludedTurns: 0,
+                            actualExceededInputBudget: 'unreported',
                         },
                     },
                 ],
@@ -426,6 +456,197 @@ describe('createChatService', () => {
                 ...EMPTY_CONVERSATION_USAGE,
                 unreportedTurns: 1,
             })
+        })
+    })
+
+    describe('context selection', () => {
+        // 1 character = 1 estimated token, no overhead or margin. The budget fits the
+        // system prompt, a 2-character message and exactly one turn of 'Ux' + 'Rx'.
+        const SYSTEM_TOKENS = SYSTEM_PROMPT.length
+        const ONE_TURN = { charactersPerToken: 1, messageOverheadTokens: 0, safetyMargin: 0 }
+        const oneTurnBudget = (): ContextConfig => ({
+            ...ONE_TURN,
+            inputTokenBudget: SYSTEM_TOKENS + 2 + 4,
+        })
+        const contextLog = (logs: unknown[][], index: number) =>
+            (logs[index][1] as { context: Record<string, unknown> }).context
+
+        // Sends U1..Un, each answered with R1..Rn, in one conversation.
+        const converse = async (chat: ReturnType<typeof setup>, turns: number) => {
+            chat.replyWith('R1')
+            const { conversationId } = await chat.chat.sendMessage({ message: 'U1' })
+            for (let n = 2; n <= turns; n++) {
+                chat.replyWith(`R${n}`)
+                await chat.chat.sendMessage({ conversationId, message: `U${n}` })
+            }
+            return conversationId
+        }
+
+        it('sends only the selected context while storing the complete history', async () => {
+            const service = setup(oneTurnBudget())
+            const conversationId = await converse(service, 4)
+
+            // Each request carried only the newest turn that fits, then the new message.
+            assert.deepEqual(
+                service.requests.map((request) => request.messages),
+                [
+                    [user('U1')],
+                    [user('U1'), assistant('R1'), user('U2')],
+                    [user('U2'), assistant('R2'), user('U3')],
+                    [user('U3'), assistant('R3'), user('U4')],
+                ],
+            )
+            // The system prompt is still sent separately, never as a message.
+            assert.ok(service.requests.every((request) => request.systemPrompt === SYSTEM_PROMPT))
+            // Regression: trimming what is sent never trims what is stored.
+            assert.deepEqual(service.conversations.get(conversationId)?.messages, [
+                user('U1'),
+                assistant('R1'),
+                user('U2'),
+                assistant('R2'),
+                user('U3'),
+                assistant('R3'),
+                user('U4'),
+                assistant('R4'),
+            ])
+        })
+
+        it('appends exactly one complete turn per successful inference', async () => {
+            const service = setup(oneTurnBudget())
+            const conversationId = await converse(service, 3)
+            const before = service.conversations.get(conversationId)?.messages ?? []
+
+            service.replyWith('R4')
+            await service.chat.sendMessage({ conversationId, message: 'U4' })
+
+            assert.deepEqual(service.conversations.get(conversationId)?.messages, [
+                ...before,
+                user('U4'),
+                assistant('R4'),
+            ])
+        })
+
+        it('rejects a first message over the budget with 400, without calling the LLM', async () => {
+            const service = setup({ ...ONE_TURN, inputTokenBudget: SYSTEM_TOKENS + 2 })
+            await assert.rejects(service.chat.sendMessage({ message: 'U1 too long' }), (error) => {
+                assert.ok(isHttpError(400)(error))
+                assert.equal((error as HttpError).message, MESSAGE_TOO_LONG)
+                return true
+            })
+            assert.equal(service.requests.length, 0)
+        })
+
+        it('rejects a follow-up over the budget, keeps history and releases the conversation', async () => {
+            const service = setup(oneTurnBudget())
+            const conversationId = await converse(service, 2)
+            const before = service.conversations.get(conversationId)
+
+            await assert.rejects(
+                service.chat.sendMessage({ conversationId, message: 'far too long' }),
+                isHttpError(400),
+            )
+
+            assert.equal(service.requests.length, 2)
+            assert.equal(service.conversations.get(conversationId), before)
+            // Not left in flight: the next valid message is accepted.
+            service.replyWith('R3')
+            await service.chat.sendMessage({ conversationId, message: 'U3' })
+            assert.equal(service.conversations.get(conversationId)?.messages.length, 6)
+        })
+
+        it('keeps the complete history and usage when trimmed inference fails', async () => {
+            const service = setup(oneTurnBudget())
+            const conversationId = await converse(service, 3)
+            const before = service.conversations.get(conversationId)
+
+            service.failWith(new LlmError({ kind: 'network', retryable: true }))
+            await assert.rejects(
+                service.chat.sendMessage({ conversationId, message: 'U4' }),
+                LlmError,
+            )
+
+            assert.equal(service.conversations.get(conversationId), before)
+            assert.equal(before?.messages.length, 6)
+            // Released after the failure.
+            service.replyWith('R4')
+            await service.chat.sendMessage({ conversationId, message: 'U4' })
+        })
+
+        it('accumulates the reported usage of trimmed requests as before', async () => {
+            const service = setup(oneTurnBudget())
+            service.replyWith('R1', tokens(100, 5, 110))
+            const { conversationId } = await service.chat.sendMessage({ message: 'U1' })
+            service.replyWith('R2', tokens(120, 6, 130))
+            await service.chat.sendMessage({ conversationId, message: 'U2' })
+            service.replyWith('R3') // no usage reported
+            await service.chat.sendMessage({ conversationId, message: 'U3' })
+
+            assert.deepEqual(service.conversations.get(conversationId)?.usage, {
+                inputTokens: 220,
+                outputTokens: 11,
+                totalTokens: 240,
+                reportedTurns: 2,
+                unreportedTurns: 1,
+            })
+        })
+
+        it('logs estimated tokens and included/excluded turns, keeping missing usage unreported', async () => {
+            const service = setup(oneTurnBudget())
+            await converse(service, 3)
+
+            assert.deepEqual(contextLog(service.logs, 2), {
+                estimatedInputTokens: SYSTEM_TOKENS + 2 + 4,
+                actualInputTokens: 'unreported',
+                effectiveInputBudget: SYSTEM_TOKENS + 6,
+                inputTokenBudget: SYSTEM_TOKENS + 6,
+                includedTurns: 1,
+                excludedTurns: 1,
+                actualExceededInputBudget: 'unreported',
+            })
+        })
+
+        it('keeps a successful reply whose actual usage exceeds the budget, and records it', async () => {
+            const config = oneTurnBudget()
+            const service = setup(config)
+            service.replyWith(
+                'R1',
+                tokens(config.inputTokenBudget + 1, 2, config.inputTokenBudget + 3),
+            )
+
+            const response = await service.chat.sendMessage({ message: 'U1' })
+
+            assert.equal(response.message.content, 'R1')
+            assert.equal(service.requests.length, 1) // not retried
+            assert.equal(service.conversations.get(response.conversationId)?.messages.length, 2)
+            assert.equal(
+                service.conversations.get(response.conversationId)?.usage.inputTokens,
+                config.inputTokenBudget + 1,
+            )
+            assert.equal(contextLog(service.logs, 0).actualExceededInputBudget, true)
+        })
+
+        it('refuses to start with an invalid context configuration', () => {
+            const build = (context: ContextConfig) => () =>
+                createChatService({
+                    llm: { generate: () => Promise.reject(new Error()) },
+                    conversations: createConversationStore(),
+                    context,
+                })
+
+            assert.throws(
+                build({ ...DEFAULT_CONTEXT_CONFIG, safetyMargin: 1 }),
+                /Invalid context configuration/,
+            )
+            assert.throws(
+                build({ ...DEFAULT_CONTEXT_CONFIG, inputTokenBudget: NaN }),
+                /Invalid context configuration/,
+            )
+            // A system prompt that can never fit is a server error, found at startup.
+            assert.throws(
+                build({ ...ONE_TURN, inputTokenBudget: SYSTEM_TOKENS - 1 }),
+                /the system prompt alone exceeds the effective input budget/,
+            )
+            assert.doesNotThrow(build({ ...ONE_TURN, inputTokenBudget: SYSTEM_TOKENS }))
         })
     })
 })
