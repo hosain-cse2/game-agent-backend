@@ -63,12 +63,12 @@ export const selectContext = ({
     config,
 }: ContextSelectionInput): ContextSelection => {
     assertCompleteTurns(history)
-    const budget = effectiveInputBudget(config)
+    const effectiveBudget = effectiveInputBudget(config)
 
     const mandatoryTokens =
         (systemPrompt === undefined ? 0 : checked(estimateTextTokens(systemPrompt, config))) +
         checked(estimateMessageTokens(userMessage, config))
-    if (mandatoryTokens > budget) {
+    if (mandatoryTokens > effectiveBudget) {
         return { fits: false, estimatedMandatoryTokens: mandatoryTokens }
     }
 
@@ -79,7 +79,7 @@ export const selectContext = ({
         const turnTokens =
             checked(estimateMessageTokens(history[start - 2], config)) +
             checked(estimateMessageTokens(history[start - 1], config))
-        if (usedTokens + turnTokens > budget) {
+        if (usedTokens + turnTokens > effectiveBudget) {
             break
         }
         usedTokens += turnTokens

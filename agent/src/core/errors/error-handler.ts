@@ -24,7 +24,7 @@ const getType = (err: unknown): string | undefined =>
 
 // LLM failures are upstream (server-side) problems, never client errors.
 // The frontend shows these messages to users as they are.
-const toLlmResponse = (err: LlmError): { status: number; body: ErrorResponse } => {
+const llmErrorToHttp = (err: LlmError): { status: number; body: ErrorResponse } => {
     if (err.kind === 'timeout') {
         return {
             status: 504,
@@ -49,7 +49,7 @@ const toLlmResponse = (err: LlmError): { status: number; body: ErrorResponse } =
 
 const toResponse = (err: unknown): { status: number; body: ErrorResponse } => {
     if (err instanceof LlmError) {
-        return toLlmResponse(err)
+        return llmErrorToHttp(err)
     }
 
     if (err instanceof HttpError) {

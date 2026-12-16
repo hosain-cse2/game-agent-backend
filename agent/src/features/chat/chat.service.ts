@@ -28,7 +28,7 @@ type ChatServiceDeps = {
     conversations: ConversationStore
     logger?: Logger
     // Defaults to DEFAULT_CONTEXT_CONFIG; tests pass smaller budgets.
-    context?: ContextConfig
+    contextConfig?: ContextConfig
 }
 
 export const MESSAGE_TOO_LONG =
@@ -41,13 +41,13 @@ export const createChatService = ({
     llm,
     conversations,
     logger = console,
-    context = DEFAULT_CONTEXT_CONFIG,
+    contextConfig = DEFAULT_CONTEXT_CONFIG,
 }: ChatServiceDeps): ChatService => {
     // Fail when the app is built, not on the first request: an invalid setting,
     // or a system prompt that can never fit, is a server configuration error.
-    const contextConfig = parseContextConfig(context)
-    const inputBudget = effectiveInputBudget(contextConfig)
-    if (estimateTextTokens(SYSTEM_PROMPT, contextConfig) > inputBudget) {
+    const validatedConfig = parseContextConfig(contextConfig)
+    const effectiveBudget = effectiveInputBudget(validatedConfig)
+    if (estimateTextTokens(SYSTEM_PROMPT, validatedConfig) > effectiveBudget) {
         throw new Error(
             'Invalid context configuration: the system prompt alone exceeds the effective input budget',
         )
@@ -66,7 +66,7 @@ export const createChatService = ({
             history,
             systemPrompt: SYSTEM_PROMPT,
             userMessage,
-            config: contextConfig,
+            config: validatedConfig,
         })
         if (!selection.fits) {
             // Only the user's own message can push the mandatory context over the
@@ -106,14 +106,14 @@ export const createChatService = ({
                 context: {
                     estimatedInputTokens: selected.estimatedInputTokens,
                     actualInputTokens: actualInputTokens ?? 'unreported',
-                    effectiveInputBudget: inputBudget,
-                    inputTokenBudget: contextConfig.inputTokenBudget,
+                    effectiveInputBudget: effectiveBudget,
+                    inputTokenBudget: validatedConfig.inputTokenBudget,
                     includedTurns: selected.includedTurns,
                     excludedTurns: selected.excludedTurns,
                     actualExceededInputBudget:
                         actualInputTokens === undefined
                             ? 'unreported'
-                            : actualInputTokens > contextConfig.inputTokenBudget,
+                            : actualInputTokens > validatedConfig.inputTokenBudget,
                 },
             })
         } catch {
