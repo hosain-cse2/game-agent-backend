@@ -5,6 +5,7 @@ import { errorHandler, notFoundHandler } from './core/errors/error-handler'
 import { createChatRouter } from './features/chat/chat.routes'
 import type { Logger } from './features/chat/chat.service'
 import { createChatService } from './features/chat/chat.service'
+import type { ContextConfig } from './features/chat/context.config'
 import type { ConversationStore } from './features/chat/conversation.store'
 import type { LlmProvider } from './integrations/llm/llm.types'
 
@@ -14,6 +15,8 @@ type AppConfig = {
     conversationStore: ConversationStore
     // Defaults to console; tests pass a silent one.
     logger?: Logger
+    // Defaults to DEFAULT_CONTEXT_CONFIG; invalid settings stop the app from being built.
+    context?: ContextConfig
 }
 
 // Builds the app from explicit config and dependencies instead of reading
@@ -23,6 +26,7 @@ export const createApp = ({
     llmProvider,
     conversationStore,
     logger,
+    context,
 }: AppConfig): Express => {
     const app = express()
 
@@ -40,6 +44,7 @@ export const createApp = ({
         llm: llmProvider,
         conversations: conversationStore,
         logger,
+        context,
     })
     app.use('/api/chat', createChatRouter(chatService))
 

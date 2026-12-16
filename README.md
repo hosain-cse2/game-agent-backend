@@ -2,7 +2,7 @@
 
 > A learning-first agentic AI backend for intelligent game discovery and personalized gaming assistance.
 
-**Status:** Stage 4C complete; Stage 4D (Context Engineering) next — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP server | **Language:** TypeScript
+**Status:** Stage 4D (Context Engineering) implemented, experimental validation pending — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP server | **Language:** TypeScript
 
 ## 1. Project vision
 
@@ -14,20 +14,20 @@ The initial target is a small end-to-end prototype within one week of focused le
 
 ## 2. Project status
 
-| Stage | Name                          | Status                |
-| ----- | ----------------------------- | --------------------- |
-| 1     | Project Foundation            | Completed             |
-| 2A    | Backend Chat API              | Completed             |
-| 2B    | Frontend Integration          | Completed             |
-| 3     | Direct LLM Integration        | Completed             |
-| 4A    | Multi-turn LLM Communication  | Completed             |
-| 4B    | Conversation State Management | Completed (in-memory) |
-| 4C    | Tokens and Token Accounting   | Completed             |
-| 4D    | Context Engineering           | **Next**              |
+| Stage | Name                          | Status                                                    |
+| ----- | ----------------------------- | --------------------------------------------------------- |
+| 1     | Project Foundation            | Completed                                                 |
+| 2A    | Backend Chat API              | Completed                                                 |
+| 2B    | Frontend Integration          | Completed                                                 |
+| 3     | Direct LLM Integration        | Completed                                                 |
+| 4A    | Multi-turn LLM Communication  | Completed                                                 |
+| 4B    | Conversation State Management | Completed (in-memory)                                     |
+| 4C    | Tokens and Token Accounting   | Completed                                                 |
+| 4D    | Context Engineering           | **In progress** (implemented; validation in 4D.6 pending) |
 
-**Implemented today:** a React chat UI (separate repository) talks to `POST /api/chat`, which answers multi-turn conversations with Gemini through a provider-independent `LlmProvider`. Conversation history and cumulative token usage are server-owned and kept **in memory**. Requests and LLM responses are validated at runtime, and failures map to safe, classified error responses.
+**Implemented today:** a React chat UI (separate repository) talks to `POST /api/chat`, which answers multi-turn conversations with Gemini through a provider-independent `LlmProvider`. Conversation history and cumulative token usage are server-owned and kept **in memory**; each request sends only the newest complete turns that fit an estimated input token budget. Requests and LLM responses are validated at runtime, and failures map to safe, classified error responses.
 
-**Not implemented yet:** context management, retries, structured outputs, tools, the Agent Loop, MCP, persistence, memory, RAG, authentication and deployment. Stages 4E–13 are listed in the [roadmap](#10-learning-and-implementation-roadmap).
+**Not implemented yet:** summarization, retries, structured outputs, tools, the Agent Loop, MCP, persistence, memory, RAG, authentication and deployment. Stages 4E–13 are listed in the [roadmap](#10-learning-and-implementation-roadmap).
 
 ## 3. Learning objectives and philosophy
 
@@ -66,7 +66,7 @@ The frontend and backend must be independently releasable. The Agent application
 
 ## 5. Architecture
 
-### 5.1 Current architecture (implemented after Stage 4C)
+### 5.1 Current architecture (implemented)
 
 ```mermaid
 flowchart LR
@@ -75,9 +75,11 @@ flowchart LR
     subgraph AGENT_APP["Agent application: agent/"]
         API["Express app<br/>CORS, 32kb JSON limit"] --> ROUTE["Chat router + controller<br/>Zod request validation"]
         ROUTE --> SVC["ChatService<br/>server-owned history<br/>per-conversation in-flight guard"]
+        SVC <-->|"full history in,<br/>selected context out"| CTXSEL["selectContext()<br/>token budget, sliding window<br/>pure function"]
+        CTXSEL --> EST["Token estimator<br/>local, approximate"]
         SVC -->|"addTurnUsage()"| USAGE["Cumulative ConversationUsage<br/>pure function, no service"]
         SVC -->|"messages + usage<br/>saved together"| STORE[("ConversationStore<br/>in-memory Map, frozen copies")]
-        SVC <-->|"LlmRequest: full history<br/>LlmResponse: text + TokenUsage"| PORT["LlmProvider<br/>provider-independent interface"]
+        SVC <-->|"LlmRequest: selected context<br/>LlmResponse: text + TokenUsage"| PORT["LlmProvider<br/>provider-independent interface"]
         GEM["GeminiProvider<br/>Zod response validation<br/>maps to LlmResponse + TokenUsage"] -.->|implements| PORT
         SVC --> LOG["Usage log<br/>console.info, 8-char ID"]
         ROUTE -.->|"ZodError, HttpError, LlmError"| ERR["Central error handler<br/>safe JSON errors"]
@@ -88,7 +90,7 @@ flowchart LR
 
 How to read it:
 
-- **One request:** the controller validates the body, then `ChatService` loads the conversation, guards it against concurrent requests (`409`), sends the full history to the `LlmProvider` and, only after a successful reply, saves the new messages and the updated `ConversationUsage` in one `update()`.
+- **One request:** the controller validates the body, then `ChatService` loads the conversation, guards it against concurrent requests (`409`), selects the turns that fit the input budget, sends only those to the `LlmProvider` and, only after a successful reply, adds the new turn to the **complete** stored history and saves it with the updated `ConversationUsage` in one `update()`.
 - **Token usage** flows from Gemini's `usageMetadata` → `GeminiProvider` (validated, mapped to `TokenUsage`) → `ChatService` → `addTurnUsage()` → `ConversationStore`. It is logged, never returned to the client.
 - **Errors** from validation, the service or the provider are thrown and turned into safe JSON responses by the central error handler (the dotted arrow covers errors raised anywhere in the request).
 - **Composition root:** `index.ts` validates the environment, creates the `GeminiProvider` and the `ConversationStore` once and injects them into `createApp()`. It is the only file that knows Gemini is in use.
@@ -222,13 +224,19 @@ game-agent-backend/
 │   │   ├── core/
 │   │   │   └── errors/
 │   │   │       ├── error-handler.ts  # 404 handler and central error handler
-│   │   │       └── http-error.ts     # HttpError: expected client errors (404, 409)
+│   │   │       └── http-error.ts     # HttpError: expected client errors (400, 404, 409)
 │   │   ├── features/
 │   │   │   └── chat/
 │   │   │       ├── chat.routes.ts      # createChatRouter(chatService): POST /api/chat
 │   │   │       ├── chat.controller.ts  # createPostChat(chatService): validates, replies
-│   │   │       ├── chat.service.ts     # createChatService(): history, LLM call, in-flight guard, usage
+│   │   │       ├── chat.service.ts     # createChatService(): history, context, LLM call, in-flight guard, usage
 │   │   │       ├── chat.service.test.ts
+│   │   │       ├── context.config.ts   # ContextConfig: defaults, validation, effective budget
+│   │   │       ├── context.config.test.ts
+│   │   │       ├── context.selector.ts # selectContext(): newest complete turns that fit (pure)
+│   │   │       ├── context.selector.test.ts
+│   │   │       ├── token.estimator.ts  # Local, approximate token estimation (pure)
+│   │   │       ├── token.estimator.test.ts
 │   │   │       ├── conversation.store.ts  # createConversationStore(): in-memory Map
 │   │   │       ├── conversation.store.test.ts
 │   │   │       ├── conversation.usage.ts  # addTurnUsage(): cumulative token usage (pure)
@@ -262,15 +270,15 @@ game-agent-backend/
 └── README.md
 ```
 
-Implemented: validated environment configuration, CORS, centralized error handling, `GET /health` and `POST /api/chat` answered by the Gemini API through the `LlmProvider` abstraction, with multi-turn conversations and cumulative token accounting kept in memory. The MCP server and all other target responsibilities are still placeholders. Do not treat planned modules as implemented.
+Implemented: validated environment configuration, CORS, centralized error handling, `GET /health` and `POST /api/chat` answered by the Gemini API through the `LlmProvider` abstraction, with multi-turn conversations and cumulative token accounting kept in memory, and token-budgeted context selection. The MCP server and all other target responsibilities are still placeholders. Do not treat planned modules as implemented.
 
 ## 8. Implementation details
 
 ### LLM integration
 
-- **Current behavior.** One LLM request per user message, containing a fixed GameAgent system prompt and the **whole conversation so far** plus the new message, with `temperature: 1`, `maxOutputTokens: 1024`, a 45-second timeout covering the whole exchange, no retries and no streaming.
+- **Current behavior.** One LLM request per user message, containing a fixed GameAgent system prompt, the **newest complete turns that fit the input budget** (see [Context engineering](#context-engineering)) and the new message, with `temperature: 1`, `maxOutputTokens: 1024`, a 45-second timeout covering the whole exchange, no retries and no streaming.
 - **Dependency inversion.** `features/chat` depends on the `LlmProvider` type only. Tests pass a fake provider.
-- **The provider is stateless.** `LlmProvider.generate()` receives the full ordered message list on every call and knows nothing about conversation IDs or storage.
+- **The provider is stateless.** `LlmProvider.generate()` receives the ordered messages to send on every call and knows nothing about conversation IDs or storage.
 - **Gemini responses are untrusted.** The provider checks the HTTP status, then validates the body with Zod (`safeParse`), takes the first candidate, requires `finishReason: STOP`, removes thought parts and rejects empty text. Token usage is mapped to the provider-independent `TokenUsage` (see [Token accounting](#token-accounting)); `modelVersion` falls back to the configured model.
 - **Failures** become an `LlmError` carrying only sanitized diagnostics (kind, upstream status, retryable flag, provider reason code). Raw provider messages and response bodies are never stored, logged or returned.
 
@@ -279,13 +287,56 @@ Implemented: validated environment configuration, CORS, centralized error handli
 The backend owns conversation history. The client sends only its latest message and, after the first reply, the `conversationId` the server returned.
 
 - **Store.** `createConversationStore()` keeps conversations (`{ id, messages, usage }`, oldest message first) in a `Map` inside a closure. One store is created in `index.ts` and lives as long as the process; tests create their own. Stored conversations are frozen copies, so callers can't change history by accident.
-- **Turns are saved only after success.** The service sends the stored history plus the new user message to the LLM, and saves the user message and the reply together only when the LLM call succeeds. A failed call changes nothing, and a failed first message creates no conversation.
+- **Turns are saved only after success.** The service sends the selected context, which ends with the new user message, to the LLM, and saves the user message and the reply together only when the LLM call succeeds. A failed call changes nothing, and a failed first message creates no conversation.
 - **Concurrent requests.** While a conversation waits for a reply, another message to it gets `409`. Different conversations run concurrently. The guard is a `Set` in the service and is always released (`try`/`finally`).
-- **Temporary limitations (learning stage).** Conversations live in memory only: they are lost when the backend restarts, are not shared between processes, and the concurrency guard covers a single process. History grows without limit and is sent in full every time (no token budget, truncation or summarization yet; this is Stage 4D). There is no authentication, so anyone who knows a conversation ID can continue that conversation.
+- **Temporary limitations (learning stage).** Conversations live in memory only: they are lost when the backend restarts, are not shared between processes, and the concurrency guard covers a single process. Stored history grows without limit; only what is sent to the LLM is bounded. There is no authentication, so anyone who knows a conversation ID can continue that conversation.
+
+### Context engineering
+
+Added in Stage 4D. The LLM is stateless, so history must be resent with every request. Instead of sending all of it, the backend sends what fits an application-level input budget.
+
+**Conversation state and inference context are separate:**
+
+| Concept            | What it is                                                         | Bounded?                     |
+| ------------------ | ------------------------------------------------------------------ | ---------------------------- |
+| Conversation state | The complete history in `ConversationStore`                        | No: never trimmed            |
+| Inference context  | System prompt + selected turns + current message, for one LLM call | Yes: by the effective budget |
+
+New history is always built from the complete stored history, never from the selected context, so trimming what is sent never deletes anything.
+
+**Selection** (`selectContext()`, a pure function):
+
+1. Estimate the mandatory context: the system prompt (counted once) and the current user message. If it exceeds the effective budget, the request fails with `400` before any LLM call. Exactly equal is valid.
+2. Walk back through the stored turns, newest first, adding each complete user + assistant turn whose whole estimate fits.
+3. Stop at the first turn that does not fit. It is never skipped to include older turns, so the model never sees a gap.
+4. Return the selected messages in chronological order with the estimated tokens and the included and excluded turn counts.
+
+Messages are never truncated and turns are never split. If even the newest turn is too large, only the mandatory context is sent. Stored history that does not consist of complete turns is a bug and fails with `500`.
+
+**Estimation** (`token.estimator.ts`) is local and approximate: `Math.ceil(content.length / charactersPerToken) + messageOverheadTokens` per message, where `length` counts UTF-16 code units. There is no tokenizer dependency and no `countTokens` request.
+
+**Configuration** (`DEFAULT_CONTEXT_CONFIG` in `context.config.ts`):
+
+| Setting                 | Default | Meaning                                               |
+| ----------------------- | ------- | ----------------------------------------------------- |
+| `inputTokenBudget`      | 8192    | Application limit on input tokens per request         |
+| `charactersPerToken`    | 3       | Characters per estimated token                        |
+| `messageOverheadTokens` | 4       | Added per message, and once for the system prompt     |
+| `safetyMargin`          | 0.1     | Fraction of the budget held back for estimation error |
+
+The effective budget is `Math.floor(inputTokenBudget * (1 - safetyMargin))`: 7372 estimated tokens by default. It is separate from `maxOutputTokens` and far below the model's own limit. These are code constants, like `TEMPERATURE`, not environment variables; `createApp({ context })` can override them. They are validated when the app is built, so invalid settings, or a system prompt that alone exceeds the budget, stop the server from starting.
+
+**Estimated vs. actual.** The budget is a hard limit on _estimated_ tokens and only a soft limit on _actual_ tokens. After each saved turn, the usage log records the estimate next to the provider's count. If the actual count exceeds `inputTokenBudget`, the reply is kept, the difference is logged and nothing is retried. Estimates never replace reported usage.
+
+**Current limitations:**
+
+- The defaults are experimental and **have not been validated** against real token counts; that is Stage 4D.6. Languages such as Japanese or Chinese can use more tokens per character than estimated.
+- Excluded turns are invisible to the model: there is no summary of them, and the API does not tell the client.
+- Stored history is unbounded and in memory.
 
 ### Token accounting
 
-Observational token accounting, added in Stage 4C. It is not billing data and has no effect on behavior: nothing is trimmed, limited or priced yet.
+Observational token accounting, added in Stage 4C. It records the usage the provider reports. It is not billing data and does not affect behavior: context selection uses local estimates, not these counts.
 
 - **Per inference.** `LlmResponse.usage` is an optional `TokenUsage` (`inputTokens`, `outputTokens`, `totalTokens`). The Gemini provider maps `promptTokenCount → inputTokens`, `candidatesTokenCount → outputTokens` and `totalTokenCount → totalTokens`. No Gemini field names leave `integrations/llm/gemini`.
 - **The provider's total is kept as reported.** It is never computed as `inputTokens + outputTokens`: Gemini's total also includes other categories, such as thinking tokens (`thoughtsTokenCount`), so it can be larger.
@@ -293,7 +344,7 @@ Observational token accounting, added in Stage 4C. It is not billing data and ha
 - **Per conversation.** Each conversation stores a frozen `ConversationUsage`: the summed `inputTokens`, `outputTokens` and `totalTokens` of turns that reported usage, plus `reportedTurns` and `unreportedTurns`. When `unreportedTurns > 0`, the totals are known to be incomplete. `addTurnUsage()` is a pure function; there is no token service.
 - **Counted exactly once, only for saved turns.** A turn's usage is added in the same `update()` that saves the turn, after a successful reply and under the per-conversation in-flight guard. Failed calls, `409` rejections and failed first messages add nothing. The totals therefore describe **reported usage of successfully saved turns**, not actual billable consumption: a request that fails after Gemini processed it (for example `MAX_TOKENS` or a timeout) may still be billed but is not counted.
 - **Not in the API.** Usage is not part of the `/api/chat` response.
-- **Logging.** After each saved turn the service logs one `console.info('LLM usage', { conversationId, model, turn, conversation })` line, where `turn` is the turn's `TokenUsage` or `'unreported'` and `conversation` is the cumulative usage. It contains no message content and no keys, and only the first 8 characters of the conversation ID: enough to match log lines, while the full ID (which lets anyone continue the conversation) never reaches the logs. A logging failure is ignored, so it can never turn a saved turn into an error response.
+- **Logging.** After each saved turn the service logs one `console.info('LLM usage', { conversationId, model, turn, conversation, context })` line, where `turn` is the turn's `TokenUsage` or `'unreported'`, `conversation` is the cumulative usage and `context` compares estimated with actual input tokens and gives the budgets and the included and excluded turn counts. It contains no message content and no keys, and only the first 8 characters of the conversation ID: enough to match log lines, while the full ID (which lets anyone continue the conversation) never reaches the logs. A logging failure is ignored, so it can never turn a saved turn into an error response.
 
 #### Model limits
 
@@ -304,6 +355,7 @@ Verified for the configured model `gemini-3.5-flash-lite` (version `3.5-flash-li
 | Input token limit (context window for the prompt) | 1,048,576 | Model capacity (`inputTokenLimit`)                     |
 | Output token limit                                | 65,536    | Model capacity (`outputTokenLimit`)                    |
 | `maxOutputTokens`                                 | 1,024     | Application (`MAX_OUTPUT_TOKENS` in `chat.service.ts`) |
+| `inputTokenBudget` (estimated tokens)             | 8,192     | Application (`context.config.ts`)                      |
 
 Model capacity is the most the model can accept or produce. `maxOutputTokens` is our own, much lower cap per reply, chosen to keep answers short and costs bounded; a reply that reaches it ends with `finishReason: MAX_TOKENS` and is rejected as incomplete (`502`). The model also supports thinking, and thinking tokens count towards the reported total. Limits differ between models and versions: re-check them when `GEMINI_MODEL` changes.
 
@@ -357,21 +409,22 @@ Stage numbers are stable. Each planned stage lists **learning objectives** (theo
 
 ### Phase II — Conversation and Context Management
 
-| Stage | Name                                  | Status    |
-| ----- | ------------------------------------- | --------- |
-| 4A    | Multi-turn LLM Communication          | Completed |
-| 4B    | Conversation State Management         | Completed |
-| 4C    | Tokens and Token Accounting           | Completed |
-| 4D    | Context Engineering                   | Next      |
-| 4E    | Inference Reliability                 | Planned   |
-| 4F    | Verification and Framework Comparison | Planned   |
+| Stage | Name                                  | Status      |
+| ----- | ------------------------------------- | ----------- |
+| 4A    | Multi-turn LLM Communication          | Completed   |
+| 4B    | Conversation State Management         | Completed   |
+| 4C    | Tokens and Token Accounting           | Completed   |
+| 4D    | Context Engineering                   | In progress |
+| 4E    | Inference Reliability                 | Planned     |
+| 4F    | Verification and Framework Comparison | Planned     |
 
-- **4A — Multi-turn LLM Communication.** Delivered: the full ordered history is sent to the stateless `LlmProvider` on every call; the frontend continues conversations. Learned: LLM statelessness, message roles, history replay.
+- **4A — Multi-turn LLM Communication.** Delivered: the full ordered history is sent to the stateless `LlmProvider` on every call (bounded since 4D); the frontend continues conversations. Learned: LLM statelessness, message roles, history replay.
 - **4B — Conversation State Management (in-memory).** Delivered: server-owned history keyed by `conversationId`, in-memory `ConversationStore` with frozen copies, `404` for unknown IDs, per-conversation in-flight guard (`409`); the frontend sends `conversationId` back. Durable persistence is Stage 9.
 - **4C — Tokens and Token Accounting.** Delivered: provider-independent `TokenUsage`, cumulative per-conversation `ConversationUsage`, usage logging with a shortened ID, verified model limits. Learned: tokenization, context windows, cumulative token growth, model capacity vs. application limits.
-- **4D — Context Engineering (next).**
+- **4D — Context Engineering (in progress).**
   - Learning objectives: context engineering fundamentals; context composition and prioritization; context windows vs. application token budgets; sliding windows; message trimming; summarization strategies; context selection.
-  - Minimum deliverable: one context management strategy in the backend, chosen at the start of 4D, with tests and verification.
+  - Implemented: local token estimation, a validated input budget, a sliding window of complete turns, and estimated vs. actual diagnostics, with tests (see [Context engineering](#context-engineering)).
+  - Pending (4D.6): experimental validation of the estimation defaults against real token usage.
   - Optional: additional strategies (for example summarization) only if the first one proves insufficient.
 - **4E — Inference Reliability.**
   - Learning objectives: timeouts, failure classification, transient vs. permanent failures, bounded retries, backoff, fallback strategies.
@@ -497,17 +550,17 @@ Every error uses the same shape. `details` appears only for validation errors. I
 }
 ```
 
-| Status      | When                                                                                                                                                                                     |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `400`       | Malformed JSON, or the body fails validation: not a JSON object, `message` missing, not a string, empty or too long, or `conversationId` not a UUID                                      |
-| `404`       | Unknown route or unsupported method; or an unknown `conversationId` (message `Conversation not found`)                                                                                   |
-| `409`       | The conversation is still waiting for the reply to an earlier message. Message: `This conversation is still waiting for a reply. Please try again shortly.`                              |
-| `413`       | Request body larger than 32kb                                                                                                                                                            |
-| other `4xx` | Other request-parsing failures (e.g. unsupported encoding); message `Invalid request`                                                                                                    |
-| `500`       | Unexpected server error (generic message only)                                                                                                                                           |
-| `502`       | The LLM failed in a way retrying is unlikely to fix: upstream 4xx (e.g. invalid key), invalid or incomplete response, empty text. Message: `The assistant couldn't generate a response.` |
-| `503`       | The LLM is temporarily unavailable: network failure or upstream 429/500/502/503/504. Message: `The assistant is temporarily unavailable. Please try again.`                              |
-| `504`       | No complete LLM response within 45 seconds. Message: `The assistant took too long to respond. Please try again.`                                                                         |
+| Status      | When                                                                                                                                                                                                                                                                                                      |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `400`       | Malformed JSON, or the body fails validation: not a JSON object, `message` missing, not a string, empty or too long, or `conversationId` not a UUID. Also a message that does not fit the input budget; message `Your message is too long for the assistant to process. Please shorten it and try again.` |
+| `404`       | Unknown route or unsupported method; or an unknown `conversationId` (message `Conversation not found`)                                                                                                                                                                                                    |
+| `409`       | The conversation is still waiting for the reply to an earlier message. Message: `This conversation is still waiting for a reply. Please try again shortly.`                                                                                                                                               |
+| `413`       | Request body larger than 32kb                                                                                                                                                                                                                                                                             |
+| other `4xx` | Other request-parsing failures (e.g. unsupported encoding); message `Invalid request`                                                                                                                                                                                                                     |
+| `500`       | Unexpected server error (generic message only)                                                                                                                                                                                                                                                            |
+| `502`       | The LLM failed in a way retrying is unlikely to fix: upstream 4xx (e.g. invalid key), invalid or incomplete response, empty text. Message: `The assistant couldn't generate a response.`                                                                                                                  |
+| `503`       | The LLM is temporarily unavailable: network failure or upstream 429/500/502/503/504. Message: `The assistant is temporarily unavailable. Please try again.`                                                                                                                                               |
+| `504`       | No complete LLM response within 45 seconds. Message: `The assistant took too long to respond. Please try again.`                                                                                                                                                                                          |
 
 `503` and `504` reflect a basic "retrying may help" classification, not a guarantee. The backend never retries automatically. Its 45-second LLM timeout is deliberately below the frontend's 60-second request timeout, so users receive the backend's message rather than a browser timeout.
 
@@ -550,7 +603,7 @@ The API runs at <http://localhost:8000>. The server refuses to start, and lists 
 
 The pre-push hook in `.githooks/` runs lint and the format check. Enable it once per clone with `git config core.hooksPath .githooks`. There are no CI workflows yet.
 
-Automated tests never call the real Gemini API and need no credentials: the Gemini provider tests mock `fetch`; the chat service and HTTP tests use a fake `LlmProvider` (and a silent fake logger); the store, usage and environment tests need no LLM at all.
+Automated tests never call the real Gemini API and need no credentials: the Gemini provider tests mock `fetch`; the chat service and HTTP tests use a fake `LlmProvider` (and a silent fake logger); the store, usage, context and environment tests need no LLM at all.
 
 `agent/experiments/` holds local learning scripts (such as the original Gemini experiment). It is ignored by Git, ESLint and Prettier and is not part of the application.
 

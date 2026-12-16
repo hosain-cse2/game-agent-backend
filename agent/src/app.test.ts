@@ -7,6 +7,8 @@ import { z } from 'zod'
 import { createApp } from './app'
 import { errorHandler } from './core/errors/error-handler'
 import { MAX_MESSAGE_LENGTH } from './features/chat/chat.schema'
+import { MESSAGE_TOO_LONG, SYSTEM_PROMPT } from './features/chat/chat.service'
+import type { ContextConfig } from './features/chat/context.config'
 import { createConversationStore } from './features/chat/conversation.store'
 import { LlmError } from './integrations/llm/llm.errors'
 import type { LlmProvider, LlmRequest, LlmResponse } from './integrations/llm/llm.types'
@@ -456,5 +458,63 @@ describe('errorHandler', () => {
         assert.deepEqual(JSON.parse(text), { error: { message: 'Internal server error' } })
         assert.doesNotMatch(text, /hunter2|at .*\.ts/)
         assert.equal(logged.mock.callCount(), 1)
+    })
+})
+
+describe('context budget', () => {
+    // 1 character = 1 estimated token: room for the system prompt plus a 2-character message.
+    const smallContext: ContextConfig = {
+        inputTokenBudget: SYSTEM_PROMPT.length + 2,
+        charactersPerToken: 1,
+        messageOverheadTokens: 0,
+        safetyMargin: 0,
+    }
+    const build = (context: ContextConfig) =>
+        createApp({
+            corsOrigin: ALLOWED_ORIGIN,
+            llmProvider: fakeLlmProvider,
+            conversationStore: createConversationStore(),
+            logger: { info: () => {} },
+            context,
+        })
+
+    it('answers a message that fits with the unchanged response contract', async (t) => {
+        nextResult = FAKE_RESPONSE
+        const { baseUrl, close } = await startServer(build(smallContext))
+        t.after(close)
+
+        const res = await fetch(`${baseUrl}/api/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ message: 'hi' }),
+        })
+
+        assert.equal(res.status, 200)
+        chatResponseSchema.parse(await res.json())
+    })
+
+    it('rejects a message over the budget with 400 in the usual error shape, without calling the LLM', async (t) => {
+        llmRequests.length = 0
+        const { baseUrl, close } = await startServer(build(smallContext))
+        t.after(close)
+
+        const res = await fetch(`${baseUrl}/api/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ message: 'too long' }),
+        })
+        const text = await res.text()
+
+        assert.equal(res.status, 400)
+        assert.deepEqual(JSON.parse(text), { error: { message: MESSAGE_TOO_LONG } })
+        assert.ok(!text.includes(SYSTEM_PROMPT))
+        assert.equal(llmRequests.length, 0)
+    })
+
+    it('refuses to build the app with an invalid context configuration', () => {
+        assert.throws(
+            () => build({ ...smallContext, charactersPerToken: 0 }),
+            /Invalid context configuration/,
+        )
     })
 })
