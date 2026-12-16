@@ -1,5 +1,12 @@
 import { isRetryableStatus, LlmError } from '../llm.errors'
-import type { LlmMessage, LlmProvider, LlmRequest, LlmResponse, TokenUsage } from '../llm.types'
+import type {
+    LlmMessage,
+    LlmOutputFormat,
+    LlmProvider,
+    LlmRequest,
+    LlmResponse,
+    TokenUsage,
+} from '../llm.types'
 import type { GeminiContent, GeminiRequest, GeminiResponse } from './gemini.schema'
 import { geminiResponseSchema } from './gemini.schema'
 
@@ -19,6 +26,14 @@ export type GeminiProviderConfig = {
 const toGeminiRole = (role: LlmMessage['role']): GeminiContent['role'] =>
     role === 'assistant' ? 'model' : 'user'
 
+type GeminiResponseFormat = NonNullable<GeminiRequest['generationConfig']>['responseFormat']
+
+// Free-form text is Gemini's default, so it needs no configuration.
+const toGeminiResponseFormat = (format: LlmOutputFormat | undefined): GeminiResponseFormat =>
+    format?.type === 'json'
+        ? { text: { mimeType: 'APPLICATION_JSON', schema: format.schema } }
+        : undefined
+
 const toGeminiRequest = (request: LlmRequest): GeminiRequest => ({
     // Undefined fields are dropped by JSON.stringify.
     system_instruction:
@@ -32,6 +47,7 @@ const toGeminiRequest = (request: LlmRequest): GeminiRequest => ({
     generationConfig: {
         temperature: request.temperature,
         maxOutputTokens: request.maxOutputTokens,
+        responseFormat: toGeminiResponseFormat(request.outputFormat),
     },
 })
 
@@ -126,6 +142,9 @@ const toLlmResponse = (data: unknown, configuredModel: string): LlmResponse => {
     }
     const { candidates, promptFeedback, usageMetadata, modelVersion } = result.data
 
+    // Also attached to the rejections below: those tokens were consumed too.
+    const inference = { model: modelVersion ?? configuredModel, usage: toUsage(usageMetadata) }
+
     const candidate = candidates?.[0]
     if (candidate === undefined) {
         // No candidates usually means the prompt itself was blocked.
@@ -133,13 +152,19 @@ const toLlmResponse = (data: unknown, configuredModel: string): LlmResponse => {
             kind: 'incomplete',
             retryable: false,
             reason: promptFeedback?.blockReason,
+            inference,
         })
     }
 
     // Anything other than STOP (MAX_TOKENS, SAFETY, ...) means the answer is not
     // a complete, normal answer, so it is rejected rather than shown truncated.
     if (candidate.finishReason !== 'STOP') {
-        throw new LlmError({ kind: 'incomplete', retryable: false, reason: candidate.finishReason })
+        throw new LlmError({
+            kind: 'incomplete',
+            retryable: false,
+            reason: candidate.finishReason,
+            inference,
+        })
     }
 
     // Thought parts are the model's internal reasoning, not the answer.
@@ -149,14 +174,10 @@ const toLlmResponse = (data: unknown, configuredModel: string): LlmResponse => {
         .join('')
 
     if (text.trim() === '') {
-        throw new LlmError({ kind: 'empty', retryable: false })
+        throw new LlmError({ kind: 'empty', retryable: false, inference })
     }
 
-    return {
-        text,
-        model: modelVersion ?? configuredModel,
-        usage: toUsage(usageMetadata),
-    }
+    return { text, ...inference }
 }
 
 // ---- Factory ----

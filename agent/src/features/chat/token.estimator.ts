@@ -1,4 +1,4 @@
-import type { LlmMessage } from '../../integrations/llm/llm.types'
+import type { LlmMessage, LlmOutputFormat } from '../../integrations/llm/llm.types'
 import type { ContextConfig } from './context.config'
 
 // A local, approximate token count: no tokenizer and no API call. It decides
@@ -13,3 +13,11 @@ export const estimateTextTokens = (text: string, config: EstimationConfig): numb
 
 export const estimateMessageTokens = (message: LlmMessage, config: EstimationConfig): number =>
     estimateTextTokens(message.content, config)
+
+// A JSON schema is sent along with the prompt, so it is estimated as one more piece
+// of text, serialized as it is sent. Free-form text adds nothing.
+export const estimateOutputFormatTokens = (
+    format: LlmOutputFormat,
+    config: EstimationConfig,
+): number =>
+    format.type === 'json' ? estimateTextTokens(JSON.stringify(format.schema), config) : 0

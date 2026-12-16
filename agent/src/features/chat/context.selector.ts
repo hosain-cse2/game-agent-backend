@@ -1,7 +1,11 @@
-import type { LlmMessage } from '../../integrations/llm/llm.types'
+import type { LlmMessage, LlmOutputFormat } from '../../integrations/llm/llm.types'
 import type { ContextConfig } from './context.config'
 import { calculateEffectiveInputBudget } from './context.config'
-import { estimateMessageTokens, estimateTextTokens } from './token.estimator'
+import {
+    estimateMessageTokens,
+    estimateOutputFormatTokens,
+    estimateTextTokens,
+} from './token.estimator'
 
 export type ContextSelectionInput = {
     // The complete stored history: complete [user, assistant] turns, oldest first.
@@ -9,6 +13,8 @@ export type ContextSelectionInput = {
     // Sent separately by the provider, but counted against the same budget.
     readonly systemPrompt?: string
     readonly userMessage: LlmMessage
+    // Pass the format the request will use, so its schema is reserved in the budget.
+    readonly outputFormat?: LlmOutputFormat
     readonly config: ContextConfig
 }
 
@@ -16,7 +22,7 @@ export type SelectedContext = {
     readonly fits: true
     // Selected history (oldest first) followed by the current user message.
     readonly messages: readonly LlmMessage[]
-    // Including the system prompt and the current user message.
+    // Including the system prompt, the current user message and any output schema.
     readonly estimatedInputTokens: number
     readonly includedTurns: number
     readonly excludedTurns: number
@@ -25,7 +31,8 @@ export type SelectedContext = {
 export type ContextSelection =
     | SelectedContext
     | {
-          // The system prompt and current user message alone exceed the budget.
+          // The system prompt, current user message and any output schema alone
+          // exceed the budget.
           readonly fits: false
           readonly estimatedMandatoryTokens: number
       }
@@ -60,6 +67,7 @@ export const selectContext = ({
     history,
     systemPrompt,
     userMessage,
+    outputFormat,
     config,
 }: ContextSelectionInput): ContextSelection => {
     assertCompleteTurns(history)
@@ -67,7 +75,8 @@ export const selectContext = ({
 
     const mandatoryTokens =
         (systemPrompt === undefined ? 0 : checked(estimateTextTokens(systemPrompt, config))) +
-        checked(estimateMessageTokens(userMessage, config))
+        checked(estimateMessageTokens(userMessage, config)) +
+        (outputFormat === undefined ? 0 : checked(estimateOutputFormatTokens(outputFormat, config)))
     if (mandatoryTokens > effectiveInputBudget) {
         return { fits: false, estimatedMandatoryTokens: mandatoryTokens }
     }

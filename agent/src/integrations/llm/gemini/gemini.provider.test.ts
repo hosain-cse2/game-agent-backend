@@ -165,6 +165,38 @@ describe('createGeminiProvider', () => {
         })
     })
 
+    describe('output format', () => {
+        const sentConfig = async (t: TestContext, outputFormat: LlmRequest['outputFormat']) => {
+            const fetchMock = mockFetch(t, jsonResponse(successBody))
+            await createGeminiProvider({ apiKey: API_KEY, model: MODEL }).generate({
+                ...REQUEST,
+                outputFormat,
+            })
+            return (getSentRequest(fetchMock).body as { generationConfig: unknown })
+                .generationConfig
+        }
+
+        it('sends the schema unmodified as responseFormat, keeping the other settings', async (t) => {
+            const schema = {
+                type: 'object',
+                properties: { query: { type: 'string' } },
+                required: ['query'],
+            }
+            assert.deepEqual(await sentConfig(t, { type: 'json', schema }), {
+                temperature: 1,
+                maxOutputTokens: 1024,
+                responseFormat: { text: { mimeType: 'APPLICATION_JSON', schema } },
+            })
+        })
+
+        it('sends no responseFormat for explicit free-form text', async (t) => {
+            assert.deepEqual(await sentConfig(t, { type: 'text' }), {
+                temperature: 1,
+                maxOutputTokens: 1024,
+            })
+        })
+    })
+
     describe('HTTP errors', () => {
         for (const status of [429, 500, 502, 503, 504]) {
             it(`classifies HTTP ${status} as retryable`, async (t) => {
@@ -322,6 +354,48 @@ describe('createGeminiProvider', () => {
         it('rejects a response containing only thought parts', async (t) => {
             mockFetch(t, jsonResponse(withParts([{ text: 'Reasoning...', thought: true }])))
             await assertRejectsWith({ kind: 'empty', retryable: false })
+        })
+    })
+
+    describe('usage of rejected answers', () => {
+        const usageMetadata = { promptTokenCount: 12, candidatesTokenCount: 4, totalTokenCount: 30 }
+        const USAGE = { inputTokens: 12, outputTokens: 4, totalTokens: 30 }
+        const rejection = async (t: TestContext, body: object): Promise<LlmError> => {
+            mockFetch(t, jsonResponse({ modelVersion: 'gemini-test-model-001', ...body }))
+            const error: unknown = await generate().catch((caught: unknown) => caught)
+            assert.ok(error instanceof LlmError)
+            return error
+        }
+
+        const rejected: [string, object][] = [
+            [
+                'MAX_TOKENS',
+                {
+                    candidates: [
+                        { content: { parts: [{ text: 'SECRET' }] }, finishReason: 'MAX_TOKENS' },
+                    ],
+                },
+            ],
+            ['SAFETY', { candidates: [{ finishReason: 'SAFETY' }] }],
+            ['a blocked prompt', { promptFeedback: { blockReason: 'SAFETY' } }],
+            ['empty text', { candidates: [{ finishReason: 'STOP' }] }],
+        ]
+        for (const [name, body] of rejected) {
+            it(`keeps the model and usage, but not the text, for ${name}`, async (t) => {
+                const error = await rejection(t, { ...body, usageMetadata })
+                assert.deepEqual(error.inference, { model: 'gemini-test-model-001', usage: USAGE })
+                assert.doesNotMatch(`${error.stack} ${JSON.stringify(error)}`, /SECRET/)
+            })
+        }
+
+        it('leaves unreported usage unknown, never zero', async (t) => {
+            const error = await rejection(t, { candidates: [{ finishReason: 'MAX_TOKENS' }] })
+            assert.deepEqual(error.inference, { model: 'gemini-test-model-001', usage: undefined })
+        })
+
+        it('has no inference metadata when there was no answer', async (t) => {
+            mockFetch(t, jsonResponse({}, 503))
+            await assert.rejects(generate(), { kind: 'http', inference: undefined })
         })
     })
 

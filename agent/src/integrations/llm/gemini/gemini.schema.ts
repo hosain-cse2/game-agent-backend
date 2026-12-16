@@ -17,6 +17,10 @@ export type GeminiRequest = {
     generationConfig?: {
         temperature?: number
         maxOutputTokens?: number
+        // Replaces responseMimeType/responseSchema, which Gemini has deprecated.
+        responseFormat?: {
+            text: { mimeType: 'APPLICATION_JSON'; schema: Readonly<Record<string, unknown>> }
+        }
     }
 }
 
