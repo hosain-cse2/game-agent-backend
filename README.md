@@ -23,11 +23,12 @@ The initial target is a small end-to-end prototype within one week of focused le
 | 4A    | Multi-turn LLM Communication  | Completed                                                 |
 | 4B    | Conversation State Management | Completed (in-memory)                                     |
 | 4C    | Tokens and Token Accounting   | Completed                                                 |
-| 4D    | Context Engineering           | **In progress** (implemented; validation in 4D.6 pending) |
+| 4D    | Context Engineering           | **In progress** (implemented; 4D.6 validation partly done) |
+| 5     | Structured Outputs            | **In progress** (reusable support; no feature uses it yet) |
 
 **Implemented today:** a React chat UI (separate repository) talks to `POST /api/chat`, which answers multi-turn conversations with Gemini through a provider-independent `LlmProvider`. Conversation history and cumulative token usage are server-owned and kept **in memory**; each request sends only the newest complete turns that fit an estimated input token budget. Requests and LLM responses are validated at runtime, and failures map to safe, classified error responses.
 
-**Not implemented yet:** summarization, retries, structured outputs, tools, the Agent Loop, MCP, persistence, memory, RAG, authentication and deployment. Stages 4E–13 are listed in the [roadmap](#10-learning-and-implementation-roadmap).
+**Not implemented yet:** summarization, retries, features that use structured outputs, tools, the Agent Loop, MCP, persistence, memory, RAG, authentication and deployment. Stages 4E–13 are listed in the [roadmap](#10-learning-and-implementation-roadmap).
 
 ## 3. Learning objectives and philosophy
 
@@ -247,6 +248,8 @@ game-agent-backend/
 │   │   │   └── llm/
 │   │   │       ├── llm.types.ts        # Provider-independent contracts (LlmProvider, TokenUsage, ...)
 │   │   │       ├── llm.errors.ts       # LlmError: sanitized, classified LLM failures
+│   │   │       ├── structured-output.ts      # generateStructured(): JSON output validated with Zod
+│   │   │       ├── structured-output.test.ts
 │   │   │       └── gemini/
 │   │   │           ├── gemini.provider.ts       # createGeminiProvider(): LlmProvider
 │   │   │           ├── gemini.provider.test.ts
@@ -282,6 +285,16 @@ Implemented: validated environment configuration, CORS, centralized error handli
 - **Gemini responses are untrusted.** The provider checks the HTTP status, then validates the body with Zod (`safeParse`), takes the first candidate, requires `finishReason: STOP`, removes thought parts and rejects empty text. Token usage is mapped to the provider-independent `TokenUsage` (see [Token accounting](#token-accounting)); `modelVersion` falls back to the configured model.
 - **Failures** become an `LlmError` carrying only sanitized diagnostics (kind, upstream status, retryable flag, provider reason code). Raw provider messages and response bodies are never stored, logged or returned.
 
+### Structured output
+
+Reusable support added in Stage 5. `POST /api/chat` still uses free-form text; no feature requests structured output yet.
+
+- **Contract.** `LlmRequest.outputFormat` is optional: `{ type: 'text' }` (the default) or `{ type: 'json', schema }`, where `schema` is plain JSON Schema. The Gemini provider maps it to `generationConfig.responseFormat`.
+- **`generateStructured(llm, request, schema)`** converts a Zod schema to JSON Schema, makes one call, parses the answer, validates it with the same schema and returns typed `data` with the model and usage.
+- **Failures.** Output that is not JSON (`invalid_json`) or does not match (`schema_mismatch`) becomes an `LlmError`, mapped to `502`. It carries the model and reported usage, which are logged, but never the output. The same applies to answers the provider rejects, such as `MAX_TOKENS` (see [Token accounting](#token-accounting)). A schema that cannot be converted is a bug in our code: it fails before any call. Nothing is retried.
+- **Budget is the caller's responsibility.** `generateStructured()` does not check it. Before calling it, pass `toJsonOutputFormat(schema)` to `selectContext()` as `outputFormat` and handle `fits: false`. The schema, the same one that is sent, is then reserved once, before any history is selected.
+- **Schema limits.** Gemini supports a subset of JSON Schema. String lengths, patterns, `const` (`z.literal()`) and exclusive bounds (`.positive()`) are not on its documented list, and refinements are never part of the JSON Schema. Zod still enforces them afterwards, so describe such rules in the prompt too. Types such as `z.date()` cannot be converted.
+
 ### Conversation state
 
 The backend owns conversation history. The client sends only its latest message and, after the first reply, the `conversationId` the server returned.
@@ -306,7 +319,7 @@ New history is always built from the complete stored history, never from the sel
 
 **Selection** (`selectContext()`, a pure function):
 
-1. Estimate the mandatory context: the system prompt (counted once) and the current user message. If it exceeds the effective budget, the request fails with `400` before any LLM call. Exactly equal is valid.
+1. Estimate the mandatory context: the system prompt (counted once), the current user message and, for structured output, the JSON Schema. If it exceeds the effective budget, the request fails with `400` before any LLM call. Exactly equal is valid.
 2. Walk back through the stored turns, newest first, adding each complete user + assistant turn whose whole estimate fits.
 3. Stop at the first turn that does not fit. It is never skipped to include older turns, so the model never sees a gap.
 4. Return the selected messages in chronological order with the estimated tokens and the included and excluded turn counts.
@@ -330,7 +343,7 @@ The effective budget is `Math.floor(inputTokenBudget * (1 - safetyMargin))`: 737
 
 **Current limitations:**
 
-- The defaults are experimental and **have not been validated** against real token counts; that is Stage 4D.6. Languages such as Japanese or Chinese can use more tokens per character than estimated.
+- The defaults are experimental and only **partly validated** (Stage 4D.6). One live request on 2026-12-16 with an English conversation near the budget was estimated at 6,861 input tokens; Gemini reported 4,076. So the estimate was about 1.7 times too high: safe, but history is dropped earlier than necessary. One sample does not justify changing the defaults. Other languages and code are untested; Japanese or Chinese can use more tokens per character than estimated.
 - Excluded turns are invisible to the model: there is no summary of them, and the API does not tell the client.
 - Stored history is unbounded and in memory.
 
@@ -342,7 +355,7 @@ Observational token accounting, added in Stage 4C. It records the usage the prov
 - **The provider's total is kept as reported.** It is never computed as `inputTokens + outputTokens`: Gemini's total also includes other categories, such as thinking tokens (`thoughtsTokenCount`), so it can be larger.
 - **Unknown is not zero.** Each count must be a non-negative integer. If `usageMetadata` is missing, or any of the three counts is missing or invalid, usage is `undefined` (unknown). Invalid usage never rejects an otherwise valid answer; the answer content itself is still validated strictly.
 - **Per conversation.** Each conversation stores a frozen `ConversationUsage`: the summed `inputTokens`, `outputTokens` and `totalTokens` of turns that reported usage, plus `reportedTurns` and `unreportedTurns`. When `unreportedTurns > 0`, the totals are known to be incomplete. `addTurnUsage()` is a pure function; there is no token service.
-- **Counted exactly once, only for saved turns.** A turn's usage is added in the same `update()` that saves the turn, after a successful reply and under the per-conversation in-flight guard. Failed calls, `409` rejections and failed first messages add nothing. The totals therefore describe **reported usage of successfully saved turns**, not actual billable consumption: a request that fails after Gemini processed it (for example `MAX_TOKENS` or a timeout) may still be billed but is not counted.
+- **Counted exactly once, only for saved turns.** A turn's usage is added in the same `update()` that saves the turn, after a successful reply and under the per-conversation in-flight guard. Failed calls, `409` rejections and failed first messages add nothing. The totals therefore describe **reported usage of successfully saved turns**, not actual billable consumption: a request that fails after Gemini processed it (for example `MAX_TOKENS` or a timeout) may still be billed but is not counted. When Gemini answered but the answer was rejected (`incomplete`, `empty`, `invalid_json`, `schema_mismatch`), the reported usage is kept on `LlmError.inference` and written to the error log, but not added to the totals. After a timeout or network failure, the usage is unknown.
 - **Not in the API.** Usage is not part of the `/api/chat` response.
 - **Logging.** After each saved turn the service logs one `console.info('LLM usage', { conversationId, model, turn, conversation, context })` line, where `turn` is the turn's `TokenUsage` or `'unreported'`, `conversation` is the cumulative usage and `context` compares estimated with actual input tokens and gives the budgets and the included and excluded turn counts. It contains no message content and no keys, and only the first 8 characters of the conversation ID: enough to match log lines, while the full ID (which lets anyone continue the conversation) never reaches the logs. A logging failure is ignored, so it can never turn a saved turn into an error response.
 
@@ -380,6 +393,7 @@ The LLM is a probabilistic component. Never assume that valid-looking model outp
 | Failure classification (`timeout`, `network`, `http`, `invalid_response`, `incomplete`, `empty`) | Implemented (Stage 3) |
 | Transient vs. permanent flag (`retryable`) and mapping to `503`/`504` vs. `502`                  | Implemented (Stage 3) |
 | Strict response validation; incomplete or empty answers rejected, never shown truncated          | Implemented (Stage 3) |
+| Structured output validation (`invalid_json`, `schema_mismatch`), keeping the reported usage | Implemented (Stage 5) |
 | Bounded retries with backoff for transient failures                                              | Planned (Stage 4E)    |
 | Fallback strategies (for example another model or a graceful degraded answer)                    | Planned (Stage 4E)    |
 
@@ -424,7 +438,7 @@ Stage numbers are stable. Each planned stage lists **learning objectives** (theo
 - **4D — Context Engineering (in progress).**
   - Learning objectives: context engineering fundamentals; context composition and prioritization; context windows vs. application token budgets; sliding windows; message trimming; summarization strategies; context selection.
   - Implemented: local token estimation, a validated input budget, a sliding window of complete turns, and estimated vs. actual diagnostics, with tests (see [Context engineering](#context-engineering)).
-  - Pending (4D.6): experimental validation of the estimation defaults against real token usage.
+  - 4D.6: one live English sample checked the estimation defaults and history trimming. Pending: other languages and code.
   - Optional: additional strategies (for example summarization) only if the first one proves insufficient.
 - **4E — Inference Reliability.**
   - Learning objectives: timeouts, failure classification, transient vs. permanent failures, bounded retries, backoff, fallback strategies.
@@ -439,7 +453,7 @@ Stage numbers are stable. Each planned stage lists **learning objectives** (theo
 
 | Stage | Name                                            | Status  |
 | ----- | ----------------------------------------------- | ------- |
-| 5     | Structured Outputs and Deterministic Validation | Planned |
+| 5     | Structured Outputs and Deterministic Validation | In progress |
 | 6     | Manual Tool Calling                             | Planned |
 | 7     | Agent Loop and Orchestration                    | Planned |
 | 8     | MCP Integration and Real Game Data              | Planned |

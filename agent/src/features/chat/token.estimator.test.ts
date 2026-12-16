@@ -2,7 +2,11 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { LlmMessage } from '../../integrations/llm/llm.types'
 import { DEFAULT_CONTEXT_CONFIG } from './context.config'
-import { estimateMessageTokens, estimateTextTokens } from './token.estimator'
+import {
+    estimateMessageTokens,
+    estimateOutputFormatTokens,
+    estimateTextTokens,
+} from './token.estimator'
 
 // Defaults: 3 characters per token, 4 tokens of overhead per message.
 const config = DEFAULT_CONTEXT_CONFIG
@@ -49,5 +53,14 @@ describe('token estimator', () => {
             estimateTextTokens('ab', { charactersPerToken: 0.5, messageOverheadTokens: 10 }),
             14,
         )
+    })
+
+    it('estimates a JSON output schema from its serialized form', () => {
+        const schema = { type: 'object' } // {"type":"object"} = 17 chars
+        assert.equal(estimateOutputFormatTokens({ type: 'json', schema }, config), 6 + 4)
+    })
+
+    it('adds nothing for free-form text output', () => {
+        assert.equal(estimateOutputFormatTokens({ type: 'text' }, config), 0)
     })
 })

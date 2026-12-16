@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { z } from 'zod'
+import { createGeminiProvider } from '../../integrations/llm/gemini/gemini.provider'
 import type { LlmMessage } from '../../integrations/llm/llm.types'
+import { generateStructured, toJsonOutputFormat } from '../../integrations/llm/structured-output'
 import type { ContextConfig } from './context.config'
 import type { ContextSelectionInput } from './context.selector'
 import { selectContext } from './context.selector'
@@ -146,6 +149,74 @@ describe('selectContext', () => {
 
         const without = fitting(select([], 100, { config: withOverhead, systemPrompt: undefined }))
         assert.equal(without.estimatedInputTokens, 10 + 4)
+    })
+
+    describe('with a JSON output schema', () => {
+        // {"type":"object"} = 17 characters = 17 tokens, so mandatory = 20 + 17 = 37.
+        const outputFormat = { type: 'json', schema: { type: 'object' } } as const
+
+        it('reserves the schema once, before selecting history', () => {
+            // Both turns (40) fit without the schema, only the newest one with it.
+            const history = [...turn(1), ...turn(2)]
+            assert.equal(fitting(select(history, 60)).includedTurns, 2)
+
+            const selection = fitting(select(history, 60, { outputFormat }))
+            assert.deepEqual(selection.messages, [...turn(2), CURRENT])
+            assert.equal(selection.estimatedInputTokens, 57)
+            assert.equal(selection.excludedTurns, 1)
+        })
+
+        it('accepts an exact fit and rejects one token less', () => {
+            assert.equal(fitting(select([], 37, { outputFormat })).estimatedInputTokens, 37)
+            assert.deepEqual(select([], 36, { outputFormat }), {
+                fits: false,
+                estimatedMandatoryTokens: 37,
+            })
+        })
+
+        it('reserves exactly the schema that is sent to the provider', async (t) => {
+            const schema = z.object({ query: z.string().describe('What to look up') })
+            const fetchMock = t.mock.method(globalThis, 'fetch', () =>
+                Promise.resolve(
+                    Response.json({
+                        candidates: [
+                            {
+                                content: { parts: [{ text: '{"query":"x"}' }] },
+                                finishReason: 'STOP',
+                            },
+                        ],
+                    }),
+                ),
+            )
+            const without = fitting(select([], 1000))
+            const selection = fitting(
+                select([], 1000, { outputFormat: toJsonOutputFormat(schema) }),
+            )
+            await generateStructured(
+                createGeminiProvider({ apiKey: 'test-key', model: 'test-model' }),
+                { messages: selection.messages },
+                schema,
+            )
+
+            const [, init] = fetchMock.mock.calls[0].arguments as unknown as [string, RequestInit]
+            const sent = JSON.parse(init.body as string) as {
+                generationConfig: { responseFormat: { text: { schema: unknown } } }
+            }
+            const sentSchema = JSON.stringify(sent.generationConfig.responseFormat.text.schema)
+            // 1 character = 1 token here, so reserving it twice would double the difference.
+            assert.equal(
+                selection.estimatedInputTokens - without.estimatedInputTokens,
+                sentSchema.length,
+            )
+        })
+
+        it('changes nothing for explicit free-form text', () => {
+            const history = [...turn(1), ...turn(2)]
+            assert.deepEqual(
+                select(history, 45, { outputFormat: { type: 'text' } }),
+                select(history, 45),
+            )
+        })
     })
 
     it('applies the safety margin to the budget', () => {

@@ -424,6 +424,33 @@ describe('API', () => {
             })
         }
 
+        for (const usage of [{ inputTokens: 27, outputTokens: 16, totalTokens: 43 }, undefined]) {
+            it(`logs ${usage ? 'the' : 'unreported'} usage when an answer was generated but unusable`, async (t) => {
+                const logged = t.mock.method(console, 'error', () => {})
+                nextResult = new LlmError({
+                    kind: 'schema_mismatch',
+                    retryable: false,
+                    inference: { model: 'fake-model', usage },
+                })
+
+                const res = await postChat(JSON.stringify({ message: 'hi' }))
+
+                assert.equal(res.status, 502)
+                assert.deepEqual(await res.json(), { error: { message: FAILED } })
+                assert.deepEqual(logged.mock.calls[0].arguments, [
+                    'LLM request failed',
+                    {
+                        kind: 'schema_mismatch',
+                        upstreamStatus: undefined,
+                        retryable: false,
+                        reason: undefined,
+                        model: 'fake-model',
+                        usage: usage ?? 'unreported',
+                    },
+                ])
+            })
+        }
+
         it('keeps CORS headers on LLM error responses so the browser can read them', async (t) => {
             t.mock.method(console, 'error', () => {})
             nextResult = new LlmError({ kind: 'timeout', retryable: true })

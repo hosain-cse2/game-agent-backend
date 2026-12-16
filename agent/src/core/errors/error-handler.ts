@@ -104,8 +104,15 @@ export const errorHandler: ErrorRequestHandler = (err: unknown, _req, res, next)
     // Log server-side failures; the client only sees a generic message.
     if (err instanceof LlmError) {
         // Sanitized diagnostics only: no prompts, keys or provider responses.
-        const { kind, status: upstreamStatus, retryable, reason } = err
-        console.error('LLM request failed', { kind, upstreamStatus, retryable, reason })
+        const { kind, status: upstreamStatus, retryable, reason, inference } = err
+        console.error('LLM request failed', {
+            kind,
+            upstreamStatus,
+            retryable,
+            reason,
+            // Tokens consumed by an answer that was then rejected.
+            ...(inference && { model: inference.model, usage: inference.usage ?? 'unreported' }),
+        })
     } else if (status >= 500) {
         // Not redacted yet: see README "Future considerations" before production.
         console.error(err)
