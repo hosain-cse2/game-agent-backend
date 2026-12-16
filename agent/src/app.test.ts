@@ -469,13 +469,13 @@ describe('context budget', () => {
         messageOverheadTokens: 0,
         safetyMargin: 0,
     }
-    const build = (context: ContextConfig) =>
+    const build = (contextConfig: ContextConfig) =>
         createApp({
             corsOrigin: ALLOWED_ORIGIN,
             llmProvider: fakeLlmProvider,
             conversationStore: createConversationStore(),
             logger: { info: () => {} },
-            context,
+            contextConfig,
         })
 
     it('answers a message that fits with the unchanged response contract', async (t) => {

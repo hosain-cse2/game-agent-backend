@@ -6,8 +6,8 @@ export type LlmMessage = {
     content: string
 }
 
-// Providers are stateless: every call receives the full ordered conversation
-// (oldest first), and the caller owns and stores the history.
+// Providers are stateless and remember nothing between calls: the caller stores the
+// history and chooses which messages to send (oldest first, current message last).
 export type LlmRequest = {
     systemPrompt?: string
     messages: readonly LlmMessage[]

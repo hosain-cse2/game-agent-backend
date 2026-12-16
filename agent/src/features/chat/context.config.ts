@@ -23,7 +23,7 @@ export const DEFAULT_CONTEXT_CONFIG: ContextConfig = Object.freeze({
 
 // The limit selection actually enforces: the budget minus the safety margin.
 // The default is Math.floor(8192 * 0.9) = 7372 estimated tokens.
-export const effectiveInputBudget = (config: ContextConfig): number =>
+export const calculateEffectiveInputBudget = (config: ContextConfig): number =>
     Math.floor(config.inputTokenBudget * (1 - config.safetyMargin))
 
 // z.number() rejects NaN and Infinity; z.int() accepts safe integers only.
@@ -34,7 +34,7 @@ const contextConfigSchema = z
         messageOverheadTokens: z.int().nonnegative(),
         safetyMargin: z.number().min(0).lt(1),
     })
-    .refine((config) => effectiveInputBudget(config) > 0, {
+    .refine((config) => calculateEffectiveInputBudget(config) > 0, {
         message: 'The effective input budget (after the safety margin) must be positive',
         path: ['safetyMargin'],
     })

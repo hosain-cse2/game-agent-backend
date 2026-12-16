@@ -16,7 +16,7 @@ type AppConfig = {
     // Defaults to console; tests pass a silent one.
     logger?: Logger
     // Defaults to DEFAULT_CONTEXT_CONFIG; invalid settings stop the app from being built.
-    context?: ContextConfig
+    contextConfig?: ContextConfig
 }
 
 // Builds the app from explicit config and dependencies instead of reading
@@ -26,7 +26,7 @@ export const createApp = ({
     llmProvider,
     conversationStore,
     logger,
-    context,
+    contextConfig,
 }: AppConfig): Express => {
     const app = express()
 
@@ -44,7 +44,7 @@ export const createApp = ({
         llm: llmProvider,
         conversations: conversationStore,
         logger,
-        context,
+        contextConfig,
     })
     app.use('/api/chat', createChatRouter(chatService))
 

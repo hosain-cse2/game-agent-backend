@@ -50,8 +50,8 @@ const deferred = () => {
 
 // A fake LLM: records every request and answers with whatever `next` returns.
 // A fake logger records every log call instead of printing it.
-// Without `context`, the service uses DEFAULT_CONTEXT_CONFIG.
-const setup = (context?: ContextConfig) => {
+// Without `contextConfig`, the service uses DEFAULT_CONTEXT_CONFIG.
+const setup = (contextConfig?: ContextConfig) => {
     const requests: LlmRequest[] = []
     let next = (): Promise<LlmResponse> => Promise.resolve(reply('Reply'))
     const llm: LlmProvider = {
@@ -63,7 +63,7 @@ const setup = (context?: ContextConfig) => {
     const logs: unknown[][] = []
     const logger: Logger = { info: (...args: unknown[]) => void logs.push(args) }
     const conversations = createConversationStore()
-    const chat = createChatService({ llm, conversations, logger, context })
+    const chat = createChatService({ llm, conversations, logger, contextConfig })
 
     return {
         chat,
@@ -626,11 +626,11 @@ describe('createChatService', () => {
         })
 
         it('refuses to start with an invalid context configuration', () => {
-            const build = (context: ContextConfig) => () =>
+            const build = (contextConfig: ContextConfig) => () =>
                 createChatService({
                     llm: { generate: () => Promise.reject(new Error()) },
                     conversations: createConversationStore(),
-                    context,
+                    contextConfig,
                 })
 
             assert.throws(

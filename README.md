@@ -324,7 +324,7 @@ Messages are never truncated and turns are never split. If even the newest turn 
 | `messageOverheadTokens` | 4       | Added per message, and once for the system prompt     |
 | `safetyMargin`          | 0.1     | Fraction of the budget held back for estimation error |
 
-The effective budget is `Math.floor(inputTokenBudget * (1 - safetyMargin))`: 7372 estimated tokens by default. It is separate from `maxOutputTokens` and far below the model's own limit. These are code constants, like `TEMPERATURE`, not environment variables; `createApp({ context })` can override them. They are validated when the app is built, so invalid settings, or a system prompt that alone exceeds the budget, stop the server from starting.
+The effective budget is `Math.floor(inputTokenBudget * (1 - safetyMargin))`: 7372 estimated tokens by default. It is separate from `maxOutputTokens` and far below the model's own limit. These are code constants, like `TEMPERATURE`, not environment variables; `createApp({ contextConfig })` can override them. They are validated when the app is built, so invalid settings, or a system prompt that alone exceeds the budget, stop the server from starting.
 
 **Estimated vs. actual.** The budget is a hard limit on _estimated_ tokens and only a soft limit on _actual_ tokens. After each saved turn, the usage log records the estimate next to the provider's count. If the actual count exceeds `inputTokenBudget`, the reply is kept, the difference is logged and nothing is retried. Estimates never replace reported usage.
 

@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { ContextConfig } from './context.config'
-import { DEFAULT_CONTEXT_CONFIG, effectiveInputBudget, parseContextConfig } from './context.config'
+import {
+    DEFAULT_CONTEXT_CONFIG,
+    calculateEffectiveInputBudget,
+    parseContextConfig,
+} from './context.config'
 
 const withValue = (overrides: Partial<Record<keyof ContextConfig, unknown>>): unknown => ({
     ...DEFAULT_CONTEXT_CONFIG,
@@ -19,10 +23,13 @@ describe('context configuration', () => {
     })
 
     it('derives the effective budget by flooring budget * (1 - margin)', () => {
-        assert.equal(effectiveInputBudget(DEFAULT_CONTEXT_CONFIG), 7372)
-        assert.equal(effectiveInputBudget({ ...DEFAULT_CONTEXT_CONFIG, safetyMargin: 0 }), 8192)
+        assert.equal(calculateEffectiveInputBudget(DEFAULT_CONTEXT_CONFIG), 7372)
         assert.equal(
-            effectiveInputBudget({ ...DEFAULT_CONTEXT_CONFIG, inputTokenBudget: 15 }),
+            calculateEffectiveInputBudget({ ...DEFAULT_CONTEXT_CONFIG, safetyMargin: 0 }),
+            8192,
+        )
+        assert.equal(
+            calculateEffectiveInputBudget({ ...DEFAULT_CONTEXT_CONFIG, inputTokenBudget: 15 }),
             13, // floor(13.5)
         )
     })
