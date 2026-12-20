@@ -32,10 +32,12 @@ registry.register({
     execute: () => Promise.reject(new ToolError('Nothing found.')),
 })
 
+// Adds the required context to object arguments (see tool.registry.test.ts for its rules).
 const call = (name: string, args: unknown, id = 'call-1'): LlmToolCall => ({
     id,
     name,
-    arguments: args,
+    arguments:
+        typeof args === 'object' && args !== null ? { context: 'A test call', ...args } : args,
 })
 
 describe('executeToolCall', () => {

@@ -42,6 +42,28 @@ export type ToolRegistry = {
 // Accepted by every major provider (Gemini allows more characters, others don't).
 const TOOL_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
 
+// ---- Tool-call context ----
+// Every tool call must say, in a required `context` argument, what it is for:
+// the final answer comes from a second inference, which sees the call (with its
+// context) and the result, but nothing the model didn't write down. The registry
+// adds and checks it for every tool, and removes it before the tool runs, so tools
+// never see it and never handle it themselves.
+
+const CONTEXT_PARAMETER = {
+    type: 'string',
+    description:
+        'A short, specific statement of what this call is for: the purpose, the selected items, ' +
+        'which value belongs to which item, and any assumptions or estimates. ' +
+        'It is kept with the result for your final answer. Do not include reasoning steps.',
+}
+
+const contextSchema = z.object({
+    context: z.string().trim().min(1, 'Describe what this call is for'),
+})
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null && !Array.isArray(value)
+
 const toParameters = (tool: Tool): LlmToolDefinition['parameters'] => {
     let schema: Record<string, unknown>
     try {
@@ -58,9 +80,21 @@ const toParameters = (tool: Tool): LlmToolDefinition['parameters'] => {
     if (schema.type !== 'object') {
         throw new Error(`The input schema of tool "${tool.name}" must be an object`)
     }
+    const properties = isRecord(schema.properties) ? schema.properties : {}
+    if ('context' in properties) {
+        throw new Error(`Tool "${tool.name}" cannot have its own "context" argument`)
+    }
+    const required = Array.isArray(schema.required)
+        ? schema.required.filter((key): key is string => typeof key === 'string')
+        : []
     // $schema is metadata, not a constraint, and providers don't need it.
     const { $schema: _metadata, ...parameters } = schema
-    return parameters
+    // Context first, so it reads as the first argument to write.
+    return {
+        ...parameters,
+        properties: { context: CONTEXT_PARAMETER, ...properties },
+        required: ['context', ...required],
+    }
 }
 
 // Register tools once, when the app is built. Every mistake here is a bug in our
@@ -85,10 +119,22 @@ export const createToolRegistry = (): ToolRegistry => {
                     parameters: toParameters(tool),
                 }),
                 validate: async (args) => {
-                    const result = await tool.inputSchema.safeParseAsync(args)
-                    return result.success
-                        ? { success: true, execute: () => tool.execute(result.data) }
-                        : { success: false, message: z.prettifyError(result.error) }
+                    if (!isRecord(args)) {
+                        return { success: false, message: 'The arguments must be a JSON object.' }
+                    }
+                    // The context is checked here and never reaches the tool.
+                    const { context, ...input } = args
+                    const contextResult = contextSchema.safeParse({ context })
+                    const inputResult = await tool.inputSchema.safeParseAsync(input)
+                    if (contextResult.success && inputResult.success) {
+                        return { success: true, execute: () => tool.execute(inputResult.data) }
+                    }
+                    const message = [contextResult, inputResult]
+                        .flatMap((result) =>
+                            result.success ? [] : [z.prettifyError(result.error)],
+                        )
+                        .join('\n')
+                    return { success: false, message }
                 },
             })
         },

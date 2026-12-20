@@ -7,9 +7,11 @@ import { createToolRegistry, ToolError } from './tool.registry'
 const registry = createToolRegistry()
 registry.register(calculatorTool)
 const calculate = (args: unknown) =>
-    executeToolCall(registry, { id: 'c1', name: 'calculate', arguments: args }).then(
-        (result) => result.output,
-    )
+    executeToolCall(registry, {
+        id: 'c1',
+        name: 'calculate',
+        arguments: { context: 'A test calculation', ...(args as object) },
+    }).then((result) => result.output)
 
 describe('calculatorTool', () => {
     const cases: [string, number[], number][] = [
@@ -55,21 +57,24 @@ describe('calculatorTool', () => {
         }
     })
 
-    it('describes its arguments to the model', () => {
-        assert.deepEqual(registry.definitions()[0].parameters, {
-            type: 'object',
-            properties: {
-                operation: { type: 'string', enum: ['add', 'subtract', 'multiply', 'divide'] },
-                numbers: {
-                    type: 'array',
-                    items: { type: 'number' },
-                    minItems: 2,
-                    maxItems: 100,
-                    description:
-                        'The numbers, in order. For subtract and divide, the first is the starting value.',
-                },
+    it('describes its arguments to the model, after the shared context argument', () => {
+        const { properties, required } = registry.definitions()[0].parameters as {
+            properties: Record<string, unknown>
+            required: string[]
+        }
+        assert.deepEqual(Object.keys(properties), ['context', 'operation', 'numbers'])
+        assert.deepEqual(required, ['context', 'operation', 'numbers'])
+        const { context: _context, ...business } = properties
+        assert.deepEqual(business, {
+            operation: { type: 'string', enum: ['add', 'subtract', 'multiply', 'divide'] },
+            numbers: {
+                type: 'array',
+                items: { type: 'number' },
+                minItems: 2,
+                maxItems: 100,
+                description:
+                    'The numbers, in order. For subtract and divide, the first is the starting value.',
             },
-            required: ['operation', 'numbers'],
         })
     })
 })

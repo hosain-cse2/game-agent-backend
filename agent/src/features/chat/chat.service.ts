@@ -26,8 +26,14 @@ import type { Conversation, ConversationStore } from './conversation.store'
 import { addTurnUsage, combineUsage, EMPTY_CONVERSATION_USAGE } from './conversation.usage'
 import { estimateTextTokens, estimateToolDefinitionsTokens } from './token.estimator'
 
+// The tool sentence matters because the final answer comes from a second inference
+// that only sees the tool call (with its context argument) and the result.
 export const SYSTEM_PROMPT =
-    'You are GameAgent, a video game assistant. Keep your answers under 60 words. Only recommend games relevant to the user request. You can use information from the current conversation, but never claim to have saved anything to a user profile, persistent memory or external storage.'
+    'You are GameAgent, a video game assistant. Keep your answers under 60 words and in plain conversational language. ' +
+    'Recommend games only when the user asks about games; answer other questions without promoting games. ' +
+    'You can use information from the current conversation, but never claim to have saved anything to a user profile, persistent memory or external storage. ' +
+    'Treat successful tool results as authoritative for the operations they performed, and keep the items and values they were based on. ' +
+    'Clearly identify estimated or unverified information, and never present invented prices as verified facts.'
 
 export const TEMPERATURE = 1
 export const MAX_OUTPUT_TOKENS = 1024

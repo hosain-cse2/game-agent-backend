@@ -10,6 +10,7 @@ import type {
     LlmToolCall,
     TokenUsage,
 } from '../../integrations/llm/llm.types'
+import { getToolCalls } from '../../integrations/llm/llm.types'
 import { calculatorTool } from '../tools/calculator.tool'
 import { createToolRegistry } from '../tools/tool.registry'
 import { createChatService, MESSAGE_TOO_LONG, SYSTEM_PROMPT } from './chat.service'
@@ -38,7 +39,7 @@ const text = (content: string, usage?: TokenUsage): LlmResponse => ({
 const calc = (id: string, a: number, b: number): LlmToolCall => ({
     id,
     name: 'calculate',
-    arguments: { operation: 'add', numbers: [a, b] },
+    arguments: { context: `Add ${a} and ${b}`, operation: 'add', numbers: [a, b] },
 })
 const toolCalls = (calls: LlmToolCall[], usage?: TokenUsage): LlmResponse => ({
     text: '',
@@ -137,6 +138,15 @@ describe('createChatService with tools', () => {
             },
         ])
 
+        // The call goes back with its context, which is not repeated in the result.
+        const [sentCall] = getToolCalls(first.toolCallMessage!)
+        assert.deepEqual(sentCall.arguments, {
+            context: 'Add 2 and 3',
+            operation: 'add',
+            numbers: [2, 3],
+        })
+        assert.equal(JSON.stringify(final.messages.at(-1)).includes('Add 2 and 3'), false)
+
         // Only the user message and the final answer are stored, with both usages.
         const conversation = service.conversations.get(response.conversationId)
         assert.deepEqual(conversation?.messages, [
@@ -192,7 +202,11 @@ describe('createChatService with tools', () => {
         const service = setup()
         service.queue.push(
             toolCalls([
-                { id: 'c1', name: 'calculate', arguments: { operation: 'add', numbers: ['two'] } },
+                {
+                    id: 'c1',
+                    name: 'calculate',
+                    arguments: { context: 'Add two', operation: 'add', numbers: ['two'] },
+                },
             ]),
             text('Sorry, I could not calculate that.'),
         )
@@ -238,7 +252,7 @@ describe('createChatService with tools', () => {
             { ...tokens(0, 0, 0), reportedTurns: 0, unreportedTurns: 0 },
         ).id
         service.queue.push(
-            toolCalls([{ id: 'c1', name: 'big', arguments: { size: 300 } }]),
+            toolCalls([{ id: 'c1', name: 'big', arguments: { context: 'Big text', size: 300 } }]),
             text('Here it is'),
         )
 
@@ -256,7 +270,10 @@ describe('createChatService with tools', () => {
         const message = 'Huge please'
         const service = setup(SYSTEM_PROMPT.length + TOOL_TOKENS + message.length + 500)
         service.queue.push(
-            toolCalls([{ id: 'c1', name: 'big', arguments: { size: 1000 } }], tokens(9, 1, 10)),
+            toolCalls(
+                [{ id: 'c1', name: 'big', arguments: { context: 'Huge text', size: 1000 } }],
+                tokens(9, 1, 10),
+            ),
         )
 
         await assert.rejects(service.chat.sendMessage({ message }), isHttpError(400))
