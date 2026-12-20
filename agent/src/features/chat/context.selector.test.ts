@@ -219,6 +219,57 @@ describe('selectContext', () => {
         })
     })
 
+    describe('with tools', () => {
+        // Sizes in characters = tokens (see config above).
+        const tools = [{ name: 't', description: 'd', parameters: {} }]
+        const TOOLS_TOKENS = JSON.stringify(tools).length
+        const continuation = [
+            {
+                role: 'assistant' as const,
+                parts: [
+                    { type: 'tool_call' as const, toolCall: { id: '1', name: 't', arguments: {} } },
+                ],
+            },
+            {
+                role: 'tool' as const,
+                results: [{ toolCallId: '1', name: 't', output: { result: 1 } }],
+            },
+        ]
+        const CONTINUATION_TOKENS = continuation.reduce(
+            (sum, message) => sum + JSON.stringify(message).length,
+            0,
+        )
+
+        it('reserves the tool definitions once, before selecting history', () => {
+            const selection = fitting(select([...turn(1)], 20 + TOOLS_TOKENS + 20, { tools }))
+            assert.equal(selection.estimatedInputTokens, 40 + TOOLS_TOKENS)
+            assert.equal(selection.includedTurns, 1)
+            assert.equal(
+                fitting(select([...turn(1)], 20 + TOOLS_TOKENS + 19, { tools })).includedTurns,
+                0,
+            )
+        })
+
+        it('appends the tool calls and results after the user message, as mandatory context', () => {
+            const mandatory = 20 + TOOLS_TOKENS + CONTINUATION_TOKENS
+            const selection = fitting(
+                select([...turn(1), ...turn(2)], mandatory + 20, { tools, continuation }),
+            )
+            // Older turns make room; the calls and results stay together, last.
+            assert.deepEqual(selection.messages, [...turn(2), CURRENT, ...continuation])
+            assert.equal(selection.estimatedInputTokens, mandatory + 20)
+            assert.equal(selection.excludedTurns, 1)
+        })
+
+        it('rejects when the mandatory context with tool results exceeds the budget', () => {
+            const mandatory = 20 + TOOLS_TOKENS + CONTINUATION_TOKENS
+            assert.deepEqual(select([], mandatory - 1, { tools, continuation }), {
+                fits: false,
+                estimatedMandatoryTokens: mandatory,
+            })
+        })
+    })
+
     it('applies the safety margin to the budget', () => {
         // floor(100 * 0.5) = 50: mandatory 20 + one turn of 20 = 40; two would be 60.
         const selection = fitting(

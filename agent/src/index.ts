@@ -2,6 +2,8 @@ import { createApp } from './app'
 import type { Env } from './config/env'
 import { parseEnv } from './config/env'
 import { createConversationStore } from './features/chat/conversation.store'
+import { calculatorTool } from './features/tools/calculator.tool'
+import { createToolRegistry } from './features/tools/tool.registry'
 import { createGeminiProvider } from './integrations/llm/gemini/gemini.provider'
 
 // Fail fast: refuse to start with invalid configuration.
@@ -20,7 +22,10 @@ const env = loadEnv()
 const llmProvider = createGeminiProvider({ apiKey: env.GEMINI_API_KEY, model: env.GEMINI_MODEL })
 // One store for the whole process lifetime; lost on restart (in memory only).
 const conversationStore = createConversationStore()
-const app = createApp({ corsOrigin: env.CORS_ORIGIN, llmProvider, conversationStore })
+// Every tool the model may call. Registered once, before the app is built.
+const toolRegistry = createToolRegistry()
+toolRegistry.register(calculatorTool)
+const app = createApp({ corsOrigin: env.CORS_ORIGIN, llmProvider, conversationStore, toolRegistry })
 
 app.listen(env.PORT, () => {
     console.log(`Server listening on port ${env.PORT}`)

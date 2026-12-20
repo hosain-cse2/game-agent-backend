@@ -1,10 +1,17 @@
-import type { LlmMessage, LlmOutputFormat } from '../../integrations/llm/llm.types'
+import type {
+    LlmInferenceMessage,
+    LlmMessage,
+    LlmOutputFormat,
+    LlmToolDefinition,
+} from '../../integrations/llm/llm.types'
 import type { ContextConfig } from './context.config'
 import { calculateEffectiveInputBudget } from './context.config'
 import {
+    estimateInferenceMessageTokens,
     estimateMessageTokens,
     estimateOutputFormatTokens,
     estimateTextTokens,
+    estimateToolDefinitionsTokens,
 } from './token.estimator'
 
 export type ContextSelectionInput = {
@@ -15,14 +22,19 @@ export type ContextSelectionInput = {
     readonly userMessage: LlmMessage
     // Pass the format the request will use, so its schema is reserved in the budget.
     readonly outputFormat?: LlmOutputFormat
+    // The tools offered in this request; their definitions count against the budget.
+    readonly tools?: readonly LlmToolDefinition[]
+    // Messages that follow the current user message in this interaction: the
+    // model's tool calls and their results. Mandatory, and always kept together.
+    readonly continuation?: readonly LlmInferenceMessage[]
     readonly config: ContextConfig
 }
 
 export type SelectedContext = {
     readonly fits: true
-    // Selected history (oldest first) followed by the current user message.
-    readonly messages: readonly LlmMessage[]
-    // Including the system prompt, the current user message and any output schema.
+    // Selected history (oldest first), the current user message, then the continuation.
+    readonly messages: readonly LlmInferenceMessage[]
+    // Including all mandatory context (see mandatoryTokens below).
     readonly estimatedInputTokens: number
     readonly includedTurns: number
     readonly excludedTurns: number
@@ -31,8 +43,7 @@ export type SelectedContext = {
 export type ContextSelection =
     | SelectedContext
     | {
-          // The system prompt, current user message and any output schema alone
-          // exceed the budget.
+          // The mandatory context alone exceeds the budget.
           readonly fits: false
           readonly estimatedMandatoryTokens: number
       }
@@ -68,15 +79,25 @@ export const selectContext = ({
     systemPrompt,
     userMessage,
     outputFormat,
+    tools = [],
+    continuation = [],
     config,
 }: ContextSelectionInput): ContextSelection => {
     assertCompleteTurns(history)
     const effectiveInputBudget = calculateEffectiveInputBudget(config)
 
+    // Mandatory context: everything except the history. Each part counted once.
     const mandatoryTokens =
         (systemPrompt === undefined ? 0 : checked(estimateTextTokens(systemPrompt, config))) +
         checked(estimateMessageTokens(userMessage, config)) +
-        (outputFormat === undefined ? 0 : checked(estimateOutputFormatTokens(outputFormat, config)))
+        (outputFormat === undefined
+            ? 0
+            : checked(estimateOutputFormatTokens(outputFormat, config))) +
+        checked(estimateToolDefinitionsTokens(tools, config)) +
+        continuation.reduce(
+            (sum, message) => sum + checked(estimateInferenceMessageTokens(message, config)),
+            0,
+        )
     if (mandatoryTokens > effectiveInputBudget) {
         return { fits: false, estimatedMandatoryTokens: mandatoryTokens }
     }
@@ -99,7 +120,7 @@ export const selectContext = ({
     const includedTurns = (history.length - start) / 2
     return {
         fits: true,
-        messages: [...history.slice(start), userMessage],
+        messages: [...history.slice(start), userMessage, ...continuation],
         estimatedInputTokens: usedTokens,
         includedTurns,
         excludedTurns: totalTurns - includedTurns,

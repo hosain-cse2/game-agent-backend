@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { addTurnUsage, EMPTY_CONVERSATION_USAGE } from './conversation.usage'
+import { addTurnUsage, combineUsage, EMPTY_CONVERSATION_USAGE } from './conversation.usage'
 
 describe('addTurnUsage', () => {
     it('starts from zero tokens and zero turns', () => {
@@ -55,5 +55,24 @@ describe('addTurnUsage', () => {
         assert.equal(before.totalTokens, 0)
         assert.ok(Object.isFrozen(after))
         assert.ok(Object.isFrozen(EMPTY_CONVERSATION_USAGE))
+    })
+})
+
+describe('combineUsage', () => {
+    it('adds the usage of every inference in one interaction', () => {
+        assert.deepEqual(
+            combineUsage([
+                { inputTokens: 10, outputTokens: 2, totalTokens: 15 },
+                { inputTokens: 20, outputTokens: 3, totalTokens: 25 },
+            ]),
+            { inputTokens: 30, outputTokens: 5, totalTokens: 40 },
+        )
+    })
+
+    it('is unknown, not partial, if any inference reported no usage', () => {
+        assert.equal(
+            combineUsage([{ inputTokens: 10, outputTokens: 2, totalTokens: 15 }, undefined]),
+            undefined,
+        )
     })
 })

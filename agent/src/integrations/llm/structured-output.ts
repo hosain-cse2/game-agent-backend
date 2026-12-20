@@ -32,7 +32,8 @@ export const toJsonOutputFormat = (schema: z.ZodType): LlmOutputFormat => {
 // the output itself: JSON.parse and Zod messages can quote it, so they are dropped.
 export const generateStructured = async <Schema extends z.ZodType>(
     llm: LlmProvider,
-    request: Omit<LlmRequest, 'outputFormat'>,
+    // Without tools: a tool call instead of JSON would only fail as invalid_json.
+    request: Omit<LlmRequest, 'outputFormat' | 'tools' | 'toolChoice'>,
     schema: Schema,
 ): Promise<StructuredResponse<z.output<Schema>>> => {
     const outputFormat = toJsonOutputFormat(schema)

@@ -2,7 +2,7 @@
 
 > A learning-first agentic AI backend for intelligent game discovery and personalized gaming assistance.
 
-**Status:** Stage 4D (Context Engineering) implemented, experimental validation pending — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP server | **Language:** TypeScript
+**Status:** Stage 6 (Native Tool Calling) completed; Stages 4D and 5 in progress — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP server | **Language:** TypeScript
 
 ## 1. Project vision
 
@@ -25,10 +25,11 @@ The initial target is a small end-to-end prototype within one week of focused le
 | 4C    | Tokens and Token Accounting   | Completed                                                 |
 | 4D    | Context Engineering           | **In progress** (implemented; 4D.6 validation partly done) |
 | 5     | Structured Outputs            | **In progress** (reusable support; no feature uses it yet) |
+| 6     | Native Tool Calling           | Completed                                                 |
 
-**Implemented today:** a React chat UI (separate repository) talks to `POST /api/chat`, which answers multi-turn conversations with Gemini through a provider-independent `LlmProvider`. Conversation history and cumulative token usage are server-owned and kept **in memory**; each request sends only the newest complete turns that fit an estimated input token budget. Requests and LLM responses are validated at runtime, and failures map to safe, classified error responses.
+**Implemented today:** a React chat UI (separate repository) talks to `POST /api/chat`, which answers multi-turn conversations with Gemini through a provider-independent `LlmProvider`. Conversation history and cumulative token usage are server-owned and kept **in memory**; each request sends only the newest complete turns that fit an estimated input token budget. The model can call one generic backend tool (`calculate`) in a single tool round per message. Requests and LLM responses are validated at runtime, and failures map to safe, classified error responses.
 
-**Not implemented yet:** summarization, retries, features that use structured outputs, tools, the Agent Loop, MCP, persistence, memory, RAG, authentication and deployment. Stages 4E–13 are listed in the [roadmap](#10-learning-and-implementation-roadmap).
+**Not implemented yet:** summarization, retries, features that use structured outputs, external tools (only a calculator exists), the Agent Loop, MCP, persistence, memory, RAG, authentication and deployment. Stages 4E–13 are listed in the [roadmap](#10-learning-and-implementation-roadmap).
 
 ## 3. Learning objectives and philosophy
 
@@ -227,23 +228,28 @@ game-agent-backend/
 │   │   │       ├── error-handler.ts  # 404 handler and central error handler
 │   │   │       └── http-error.ts     # HttpError: expected client errors (400, 404, 409)
 │   │   ├── features/
-│   │   │   └── chat/
-│   │   │       ├── chat.routes.ts      # createChatRouter(chatService): POST /api/chat
-│   │   │       ├── chat.controller.ts  # createPostChat(chatService): validates, replies
-│   │   │       ├── chat.service.ts     # createChatService(): history, context, LLM call, in-flight guard, usage
-│   │   │       ├── chat.service.test.ts
-│   │   │       ├── context.config.ts   # ContextConfig: defaults, validation, effective budget
-│   │   │       ├── context.config.test.ts
-│   │   │       ├── context.selector.ts # selectContext(): newest complete turns that fit (pure)
-│   │   │       ├── context.selector.test.ts
-│   │   │       ├── token.estimator.ts  # Local, approximate token estimation (pure)
-│   │   │       ├── token.estimator.test.ts
-│   │   │       ├── conversation.store.ts  # createConversationStore(): in-memory Map
-│   │   │       ├── conversation.store.test.ts
-│   │   │       ├── conversation.usage.ts  # addTurnUsage(): cumulative token usage (pure)
-│   │   │       ├── conversation.usage.test.ts
-│   │   │       ├── chat.schema.ts      # Zod request schema
-│   │   │       └── chat.types.ts       # Request and response types
+│   │   │   ├── chat/
+│   │   │   │   ├── chat.routes.ts      # createChatRouter(chatService): POST /api/chat
+│   │   │   │   ├── chat.controller.ts  # createPostChat(chatService): validates, replies
+│   │   │   │   ├── chat.service.ts     # createChatService(): history, context, LLM call, in-flight guard, usage
+│   │   │   │   ├── chat.service.test.ts
+│   │   │   │   ├── context.config.ts   # ContextConfig: defaults, validation, effective budget
+│   │   │   │   ├── context.config.test.ts
+│   │   │   │   ├── context.selector.ts # selectContext(): newest complete turns that fit (pure)
+│   │   │   │   ├── context.selector.test.ts
+│   │   │   │   ├── token.estimator.ts  # Local, approximate token estimation (pure)
+│   │   │   │   ├── token.estimator.test.ts
+│   │   │   │   ├── conversation.store.ts  # createConversationStore(): in-memory Map
+│   │   │   │   ├── conversation.store.test.ts
+│   │   │   │   ├── conversation.usage.ts  # addTurnUsage(): cumulative token usage (pure)
+│   │   │   │   ├── conversation.usage.test.ts
+│   │   │   │   ├── chat.schema.ts      # Zod request schema
+│   │   │   │   ├── chat.types.ts       # Request and response types
+│   │   │   │   └── chat.service.tools.test.ts  # Tool round tests
+│   │   │   └── tools/
+│   │   │       ├── tool.registry.ts        # createToolRegistry(): tools with Zod input schemas
+│   │   │       ├── tool.executor.ts        # executeToolCalls(): validate, run, controlled results
+│   │   │       └── calculator.tool.ts      # The "calculate" tool (add, subtract, multiply, divide)
 │   │   ├── integrations/
 │   │   │   └── llm/
 │   │   │       ├── llm.types.ts        # Provider-independent contracts (LlmProvider, TokenUsage, ...)
@@ -294,6 +300,66 @@ Reusable support added in Stage 5. `POST /api/chat` still uses free-form text; n
 - **Failures.** Output that is not JSON (`invalid_json`) or does not match (`schema_mismatch`) becomes an `LlmError`, mapped to `502`. It carries the model and reported usage, which are logged, but never the output. The same applies to answers the provider rejects, such as `MAX_TOKENS` (see [Token accounting](#token-accounting)). A schema that cannot be converted is a bug in our code: it fails before any call. Nothing is retried.
 - **Budget is the caller's responsibility.** `generateStructured()` does not check it. Before calling it, pass `toJsonOutputFormat(schema)` to `selectContext()` as `outputFormat` and handle `fits: false`. The schema, the same one that is sent, is then reserved once, before any history is selected.
 - **Schema limits.** Gemini supports a subset of JSON Schema. String lengths, patterns, `const` (`z.literal()`) and exclusive bounds (`.positive()`) are not on its documented list, and refinements are never part of the JSON Schema. Zod still enforces them afterwards, so describe such rules in the prompt too. Types such as `z.date()` cannot be converted.
+
+### Tool calling
+
+Added in Stage 6. The model can ask the backend to run a tool through Gemini's native function calling; the provider never runs a tool itself. One generic tool exists: `calculate`.
+
+**Lifecycle** of one user message (`answer()` in `chat.service.ts`), inside the existing per-conversation in-flight guard:
+
+1. Select the context with the tool definitions reserved in the budget, then call the model with `toolChoice: 'auto'`.
+2. A text-only reply is finished as before.
+3. Otherwise, execute every requested call **sequentially**, in the model's order, through `executeToolCalls()`.
+4. Append the model's tool-call turn and the results (always together, after the user message), check the budget again (older turns may be dropped) and call the model a second time with `toolChoice: 'none'`.
+5. Save only the user message and the final text answer, with the **combined usage** of both calls.
+
+At most one tool round and two inferences per message. A tool call in the second reply is rejected (`502`). Tool calls and results are never stored in the conversation.
+
+**Tool registry and validation** (`features/tools`). Tools are registered once in `index.ts`. Each has a name, a description, a Zod input schema and an `execute` function. The schema validates the model's arguments, types `execute` and generates the JSON Schema sent to the model (`io: 'input'`, without `$schema`). Duplicate names, schemas that aren't objects or can't be converted, and tools with their own `context` argument fail at startup. Tools are provider-independent: they never see Gemini structures.
+
+**Tool-call context.** The registry adds a required `context` string to **every** tool's parameters: a short statement of the call's purpose, the selected items, which value belongs to which item, and any assumptions or estimates. The registry validates it (non-empty after trimming) and removes it before the tool runs, so tools never handle it. It exists because the final answer comes from a second inference that sees only what the first one wrote: the tool call, with its context, followed by the result. The context is not repeated in the result. Example:
+
+```json
+{
+  "context": "Total monthly household expenses estimated at 1200 for rent, 400 for groceries, and 150 for utilities.",
+  "operation": "add",
+  "numbers": [1200, 400, 150]
+}
+```
+
+**Failures are data for the model.** An unknown tool, invalid arguments (including a missing context) or a failing tool becomes an error result (`unknown_tool`, `invalid_arguments`, `execution_failed`), and the model then answers the user. Only a `ToolError`'s message is passed on; any other error becomes "The tool failed unexpectedly."
+
+**`calculate`** adds, subtracts, multiplies or divides a list of 2–100 numbers, left to right, rejecting division by zero and non-finite values. Its description allows numbers given by the user, retrieved from external sources or determined by the model, and asks the model not to present estimates as verified facts.
+
+**Gemini.** Tools are sent as `functionDeclarations` with `parametersJsonSchema`, and the choice as `toolConfig.functionCallingConfig.mode` (`auto → AUTO`, `required → ANY`, `none → NONE`). The model's tool-call turn is sent back unchanged (kept as opaque `providerState`), so thought signatures, call ids, part order and unknown fields are preserved; only JSON key order may differ. All results go in one `user` content, in call order; a result carries the call's `id` only if Gemini sent one. Function-call turns without text are valid.
+
+**Budget.** The tool definitions, tool calls and results count as mandatory context, estimated from their serialized JSON (including provider state, so on the high side). If the user's message and tool results can't fit, the request fails with `400` before the next inference.
+
+**Token accounting.** The turn's usage is the sum of both inferences. If either didn't report usage, the whole turn is unreported, never a partial sum. If the turn fails after the first inference, that inference's usage is logged (`LLM usage of an unsaved turn`) but not added to the totals. The usage log has a `toolRound` field with the call counts and the first inference's usage and estimate. Rejected answers keep their usage on `LlmError.inference`.
+
+**Live validation (2026-12-20).** Gemini accepted the declarations and `toolConfig`, returned function calls with its own `id`, and accepted the unchanged model turn followed by function responses in a `user` content. Before the `context` argument, the final answer repeatedly contradicted the tool when the model chose the values itself: the first inference returned only a call with guessed numbers and no text, and the second chose items and prices that didn't match. With the `context` argument and the current system prompt, three fresh conversations (6 calls: RPG games with estimated prices, user-provided prices, estimated household expenses) each produced a context linking items to values, and each final answer kept those items, values and the tool's total and labelled estimates as such.
+
+**Counterexample (live, 2026-12-20, manual test after the three above).** "Give me any 4 games and their individual price and then total price", as the second message of a conversation. The first inference returned no text and `calculate` with `numbers: [19.99, 59.99, 29.99, 39.99]` and the context `"Total price of four games"`, which names no items. The tool correctly returned `149.96`. The final answer listed Hades ~$19.99, Baldur's Gate 3 ~$59.99, It Takes Two ~$39.99 and Stardew Valley ~$14.99 with a total of $134.96: one value differs from the tool call, and the total is the model's own, not the tool's. The context passed validation because it was non-empty. Three successes and one failure show that the `context` argument makes consistency more likely, not certain.
+
+**What is guaranteed and what isn't:**
+
+| Concern | Status | Notes |
+| --- | --- | --- |
+| Context validation and preservation | **Deterministic** | Every call has a non-empty `context` or is rejected; the call, with its context, and the result reach the second inference unchanged |
+| Context completeness | Probabilistic | Nothing checks that the context names the items or links them to values (the counterexample's context didn't) |
+| Adherence to tool results | Probabilistic | The model is told to treat results as authoritative but can ignore them |
+| Factual grounding | Not provided | Values chosen by the model (for example prices) come from its own knowledge and are unverified |
+| Final-answer consistency | Not guaranteed | The answer can contradict the tool call and result; no output validation exists yet |
+
+Checking whether the context contains the call's numbers was considered and rejected: it wouldn't prove meaningful item-value links or a consistent final answer. Stronger output validation and deterministic control belong to the reliability stage.
+
+**Current limitations:**
+
+- One tool round; multi-step calculations that need a previous result require the Agent Loop (Stage 7).
+- Values chosen by the model (for example prices) come from its own knowledge and are unverified until real data tools exist (Stage 8).
+- The context can be vague (see the counterexample) or list items and values only by order (Test 1), so links between items and values are not guaranteed.
+- The final answer can contradict the tool result; this is not validated.
+- Calls without a Gemini `id` (handled with locally generated ids that are never sent) were not observed live.
 
 ### Conversation state
 
@@ -454,7 +520,7 @@ Stage numbers are stable. Each planned stage lists **learning objectives** (theo
 | Stage | Name                                            | Status  |
 | ----- | ----------------------------------------------- | ------- |
 | 5     | Structured Outputs and Deterministic Validation | In progress |
-| 6     | Manual Tool Calling                             | Planned |
+| 6     | Manual Tool Calling                             | Completed   |
 | 7     | Agent Loop and Orchestration                    | Planned |
 | 8     | MCP Integration and Real Game Data              | Planned |
 
@@ -464,6 +530,7 @@ Stage numbers are stable. Each planned stage lists **learning objectives** (theo
 - **6 — Manual Tool Calling.**
   - Learning objectives: tool definitions, tool registry, tool selection, tool argument validation, deterministic tool execution, returning tool results to the LLM.
   - Minimum deliverable: a small allowlisted registry with one or two validated tools and one tool round trip.
+  - Delivered: native Gemini function calling behind `LlmProvider`, a Zod-based tool registry with a shared required `context` argument, a safe executor, a generic `calculate` tool and one tool round per message with combined token usage.
 - **7 — Agent Loop and Orchestration.**
   - Learning objectives: manual Agent Loop (`LLM → tool request → validation → execution → tool result → LLM`), execution state, termination conditions, maximum iterations, execution time and tool-call limits, failure handling.
   - Minimum deliverable: a bounded manual loop that feeds tool results back through context composition.

@@ -644,7 +644,7 @@ describe('createChatService', () => {
             // A system prompt that can never fit is a server error, found at startup.
             assert.throws(
                 build({ ...ONE_TURN, inputTokenBudget: SYSTEM_TOKENS - 1 }),
-                /the system prompt alone exceeds the effective input budget/,
+                /the system prompt and tool definitions alone exceed the effective input budget/,
             )
             assert.doesNotThrow(build({ ...ONE_TURN, inputTokenBudget: SYSTEM_TOKENS }))
         })

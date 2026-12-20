@@ -1,14 +1,23 @@
 import { isRetryableStatus, LlmError } from '../llm.errors'
+import { z } from 'zod'
 import type {
-    LlmMessage,
+    LlmAssistantPart,
+    LlmInferenceMessage,
     LlmOutputFormat,
     LlmProvider,
     LlmRequest,
     LlmResponse,
+    LlmToolChoice,
     TokenUsage,
 } from '../llm.types'
-import type { GeminiContent, GeminiRequest, GeminiResponse } from './gemini.schema'
-import { geminiResponseSchema } from './gemini.schema'
+import type {
+    GeminiContent,
+    GeminiFunctionCallingMode,
+    GeminiRequest,
+    GeminiResponse,
+    GeminiResponsePart,
+} from './gemini.schema'
+import { geminiResponseSchema, partSchema } from './gemini.schema'
 
 const GEMINI_API_URL = 'https://generativelanguage.googleapis.com/v1beta/models'
 
@@ -23,8 +32,72 @@ export type GeminiProviderConfig = {
 
 // ---- Request mapping: provider-independent → Gemini ----
 
-const toGeminiRole = (role: LlmMessage['role']): GeminiContent['role'] =>
-    role === 'assistant' ? 'model' : 'user'
+const FUNCTION_CALLING_MODES: Record<LlmToolChoice, GeminiFunctionCallingMode> = {
+    auto: 'AUTO',
+    required: 'ANY',
+    none: 'NONE',
+}
+
+const modelPartsSchema = z.array(partSchema)
+
+// Only this provider creates providerState, so invalid state is a bug, not bad input.
+const parseProviderState = (state: unknown): GeminiResponsePart[] => {
+    const result = modelPartsSchema.safeParse(state)
+    if (!result.success) {
+        throw new Error('The tool call message has invalid provider state')
+    }
+    return result.data
+}
+
+// Function responses echo the call's id only if Gemini gave it one; ids we made
+// up ourselves (see toAssistantParts) never reach Gemini.
+const toGeminiContents = (messages: readonly LlmInferenceMessage[]): GeminiContent[] => {
+    const geminiCallIds = new Set<string>()
+    return messages.map((message): GeminiContent => {
+        if ('parts' in message) {
+            // A model turn with tool calls goes back exactly as Gemini returned it,
+            // so thought signatures, call ids and part order survive. Only a message
+            // without providerState (not created by this provider) is rebuilt.
+            if (message.providerState === undefined) {
+                return {
+                    role: 'model',
+                    parts: message.parts.map((part) =>
+                        part.type === 'text'
+                            ? { text: part.text }
+                            : {
+                                  functionCall: {
+                                      name: part.toolCall.name,
+                                      args: part.toolCall.arguments,
+                                  },
+                              },
+                    ),
+                }
+            }
+            const parts = parseProviderState(message.providerState)
+            for (const part of parts) {
+                if (part.functionCall?.id !== undefined) geminiCallIds.add(part.functionCall.id)
+            }
+            return { role: 'model', parts }
+        }
+        if (message.role === 'tool') {
+            // All results of one model turn go in one content, in call order.
+            return {
+                role: 'user',
+                parts: message.results.map((result) => ({
+                    functionResponse: {
+                        name: result.name,
+                        id: geminiCallIds.has(result.toolCallId) ? result.toolCallId : undefined,
+                        response: result.output,
+                    },
+                })),
+            }
+        }
+        return {
+            role: message.role === 'assistant' ? 'model' : 'user',
+            parts: [{ text: message.content }],
+        }
+    })
+}
 
 type GeminiResponseFormat = NonNullable<GeminiRequest['generationConfig']>['responseFormat']
 
@@ -40,10 +113,25 @@ const toGeminiRequest = (request: LlmRequest): GeminiRequest => ({
         request.systemPrompt === undefined
             ? undefined
             : { parts: [{ text: request.systemPrompt }] },
-    contents: request.messages.map((message) => ({
-        role: toGeminiRole(message.role),
-        parts: [{ text: message.content }],
-    })),
+    contents: toGeminiContents(request.messages),
+    tools:
+        request.tools === undefined || request.tools.length === 0
+            ? undefined
+            : [
+                  {
+                      functionDeclarations: request.tools.map((tool) => ({
+                          name: tool.name,
+                          description: tool.description,
+                          parametersJsonSchema: tool.parameters,
+                      })),
+                  },
+              ],
+    toolConfig:
+        request.tools === undefined ||
+        request.tools.length === 0 ||
+        request.toolChoice === undefined
+            ? undefined
+            : { functionCallingConfig: { mode: FUNCTION_CALLING_MODES[request.toolChoice] } },
     generationConfig: {
         temperature: request.temperature,
         maxOutputTokens: request.maxOutputTokens,
@@ -134,6 +222,29 @@ const toUsage = (metadata: GeminiResponse['usageMetadata']): TokenUsage | undefi
               totalTokens: metadata.totalTokenCount,
           }
 
+// Text and function calls in their original order. Thought parts are the model's
+// internal reasoning, not the answer, so they are left out (but kept in rawParts).
+const toAssistantParts = (rawParts: readonly GeminiResponsePart[]): LlmAssistantPart[] => {
+    let callNumber = 0
+    return rawParts.flatMap((part): LlmAssistantPart[] => {
+        if (part.thought === true) return []
+        if (part.functionCall !== undefined) {
+            callNumber += 1
+            const { id, name, args } = part.functionCall
+            // Gemini may leave out the id; ours only needs to be unique in this turn.
+            return [
+                {
+                    type: 'tool_call',
+                    toolCall: { id: id ?? `call_${callNumber}`, name, arguments: args ?? {} },
+                },
+            ]
+        }
+        return part.text === undefined || part.text === ''
+            ? []
+            : [{ type: 'text', text: part.text }]
+    })
+}
+
 const toLlmResponse = (data: unknown, configuredModel: string): LlmResponse => {
     // safeParse, not parse: a ZodError here would be mistaken for a client error (400).
     const result = geminiResponseSchema.safeParse(data)
@@ -167,17 +278,22 @@ const toLlmResponse = (data: unknown, configuredModel: string): LlmResponse => {
         })
     }
 
-    // Thought parts are the model's internal reasoning, not the answer.
-    const text = (candidate.content?.parts ?? [])
-        .filter((part) => part.thought !== true)
-        .map((part) => part.text ?? '')
-        .join('')
+    const rawParts = candidate.content?.parts ?? []
+    const parts = toAssistantParts(rawParts)
+    const text = parts.map((part) => (part.type === 'text' ? part.text : '')).join('')
 
-    if (text.trim() === '') {
-        throw new LlmError({ kind: 'empty', retryable: false, inference })
+    // A turn with tool calls needs no text; one without them does.
+    if (!parts.some((part) => part.type === 'tool_call')) {
+        if (text.trim() === '') {
+            throw new LlmError({ kind: 'empty', retryable: false, inference })
+        }
+        return { text, ...inference }
     }
-
-    return { text, ...inference }
+    return {
+        text,
+        ...inference,
+        toolCallMessage: { role: 'assistant', parts, providerState: rawParts },
+    }
 }
 
 // ---- Factory ----

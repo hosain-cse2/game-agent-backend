@@ -1,4 +1,9 @@
-import type { LlmMessage, LlmOutputFormat } from '../../integrations/llm/llm.types'
+import type {
+    LlmInferenceMessage,
+    LlmMessage,
+    LlmOutputFormat,
+    LlmToolDefinition,
+} from '../../integrations/llm/llm.types'
 import type { ContextConfig } from './context.config'
 
 // A local, approximate token count: no tokenizer and no API call. It decides
@@ -21,3 +26,21 @@ export const estimateOutputFormatTokens = (
     config: EstimationConfig,
 ): number =>
     format.type === 'json' ? estimateTextTokens(JSON.stringify(format.schema), config) : 0
+
+// Tool definitions are sent with every request that offers tools, so they are
+// estimated together, serialized as one piece of text.
+export const estimateToolDefinitionsTokens = (
+    tools: readonly LlmToolDefinition[],
+    config: EstimationConfig,
+): number => (tools.length === 0 ? 0 : estimateTextTokens(JSON.stringify(tools), config))
+
+// Tool calls and results are estimated from their whole serialized message,
+// including opaque provider state (such as thought signatures). That repeats
+// some content, so the estimate errs on the high side.
+export const estimateInferenceMessageTokens = (
+    message: LlmInferenceMessage,
+    config: EstimationConfig,
+): number =>
+    'content' in message
+        ? estimateMessageTokens(message, config)
+        : estimateTextTokens(JSON.stringify(message), config)
