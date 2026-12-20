@@ -7,6 +7,7 @@ import type { Logger } from './features/chat/chat.service'
 import { createChatService } from './features/chat/chat.service'
 import type { ContextConfig } from './features/chat/context.config'
 import type { ConversationStore } from './features/chat/conversation.store'
+import type { ToolRegistry } from './features/tools/tool.registry'
 import type { LlmProvider } from './integrations/llm/llm.types'
 
 type AppConfig = {
@@ -17,6 +18,8 @@ type AppConfig = {
     logger?: Logger
     // Defaults to DEFAULT_CONTEXT_CONFIG; invalid settings stop the app from being built.
     contextConfig?: ContextConfig
+    // Tools the model may call; defaults to none.
+    toolRegistry?: ToolRegistry
 }
 
 // Builds the app from explicit config and dependencies instead of reading
@@ -27,6 +30,7 @@ export const createApp = ({
     conversationStore,
     logger,
     contextConfig,
+    toolRegistry,
 }: AppConfig): Express => {
     const app = express()
 
@@ -45,6 +49,7 @@ export const createApp = ({
         conversations: conversationStore,
         logger,
         contextConfig,
+        tools: toolRegistry,
     })
     app.use('/api/chat', createChatRouter(chatService))
 

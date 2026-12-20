@@ -3,6 +3,8 @@ import { describe, it } from 'node:test'
 import type { LlmMessage } from '../../integrations/llm/llm.types'
 import { DEFAULT_CONTEXT_CONFIG } from './context.config'
 import {
+    estimateInferenceMessageTokens,
+    estimateToolDefinitionsTokens,
     estimateMessageTokens,
     estimateOutputFormatTokens,
     estimateTextTokens,
@@ -62,5 +64,25 @@ describe('token estimator', () => {
 
     it('adds nothing for free-form text output', () => {
         assert.equal(estimateOutputFormatTokens({ type: 'text' }, config), 0)
+    })
+
+    it('estimates tool definitions together, and nothing without tools', () => {
+        const tools = [{ name: 'a', description: 'b', parameters: {} }]
+        const length = JSON.stringify(tools).length
+        assert.equal(estimateToolDefinitionsTokens(tools, config), Math.ceil(length / 3) + 4)
+        assert.equal(estimateToolDefinitionsTokens([], config), 0)
+    })
+
+    it('estimates tool messages from their whole serialized form, text messages as before', () => {
+        const toolMessage = {
+            role: 'tool' as const,
+            results: [{ toolCallId: '1', name: 'a', output: { result: 'ok' } }],
+        }
+        const length = JSON.stringify(toolMessage).length
+        assert.equal(estimateInferenceMessageTokens(toolMessage, config), Math.ceil(length / 3) + 4)
+        assert.equal(
+            estimateInferenceMessageTokens(user('abc'), config),
+            estimateMessageTokens(user('abc'), config),
+        )
     })
 })

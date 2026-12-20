@@ -25,10 +25,11 @@ The initial target is a small end-to-end prototype within one week of focused le
 | 4C    | Tokens and Token Accounting   | Completed                                                 |
 | 4D    | Context Engineering           | **In progress** (implemented; 4D.6 validation partly done) |
 | 5     | Structured Outputs            | **In progress** (reusable support; no feature uses it yet) |
+| 6     | Native Tool Calling           | **In progress** (implemented; live validation in 6.5 pending) |
 
 **Implemented today:** a React chat UI (separate repository) talks to `POST /api/chat`, which answers multi-turn conversations with Gemini through a provider-independent `LlmProvider`. Conversation history and cumulative token usage are server-owned and kept **in memory**; each request sends only the newest complete turns that fit an estimated input token budget. Requests and LLM responses are validated at runtime, and failures map to safe, classified error responses.
 
-**Not implemented yet:** summarization, retries, features that use structured outputs, tools, the Agent Loop, MCP, persistence, memory, RAG, authentication and deployment. Stages 4E–13 are listed in the [roadmap](#10-learning-and-implementation-roadmap).
+**Not implemented yet:** summarization, retries, features that use structured outputs, external tools (only a calculator exists), the Agent Loop, MCP, persistence, memory, RAG, authentication and deployment. Stages 4E–13 are listed in the [roadmap](#10-learning-and-implementation-roadmap).
 
 ## 3. Learning objectives and philosophy
 
@@ -227,23 +228,28 @@ game-agent-backend/
 │   │   │       ├── error-handler.ts  # 404 handler and central error handler
 │   │   │       └── http-error.ts     # HttpError: expected client errors (400, 404, 409)
 │   │   ├── features/
-│   │   │   └── chat/
-│   │   │       ├── chat.routes.ts      # createChatRouter(chatService): POST /api/chat
-│   │   │       ├── chat.controller.ts  # createPostChat(chatService): validates, replies
-│   │   │       ├── chat.service.ts     # createChatService(): history, context, LLM call, in-flight guard, usage
-│   │   │       ├── chat.service.test.ts
-│   │   │       ├── context.config.ts   # ContextConfig: defaults, validation, effective budget
-│   │   │       ├── context.config.test.ts
-│   │   │       ├── context.selector.ts # selectContext(): newest complete turns that fit (pure)
-│   │   │       ├── context.selector.test.ts
-│   │   │       ├── token.estimator.ts  # Local, approximate token estimation (pure)
-│   │   │       ├── token.estimator.test.ts
-│   │   │       ├── conversation.store.ts  # createConversationStore(): in-memory Map
-│   │   │       ├── conversation.store.test.ts
-│   │   │       ├── conversation.usage.ts  # addTurnUsage(): cumulative token usage (pure)
-│   │   │       ├── conversation.usage.test.ts
-│   │   │       ├── chat.schema.ts      # Zod request schema
-│   │   │       └── chat.types.ts       # Request and response types
+│   │   │   ├── chat/
+│   │   │   │   ├── chat.routes.ts      # createChatRouter(chatService): POST /api/chat
+│   │   │   │   ├── chat.controller.ts  # createPostChat(chatService): validates, replies
+│   │   │   │   ├── chat.service.ts     # createChatService(): history, context, LLM call, in-flight guard, usage
+│   │   │   │   ├── chat.service.test.ts
+│   │   │   │   ├── context.config.ts   # ContextConfig: defaults, validation, effective budget
+│   │   │   │   ├── context.config.test.ts
+│   │   │   │   ├── context.selector.ts # selectContext(): newest complete turns that fit (pure)
+│   │   │   │   ├── context.selector.test.ts
+│   │   │   │   ├── token.estimator.ts  # Local, approximate token estimation (pure)
+│   │   │   │   ├── token.estimator.test.ts
+│   │   │   │   ├── conversation.store.ts  # createConversationStore(): in-memory Map
+│   │   │   │   ├── conversation.store.test.ts
+│   │   │   │   ├── conversation.usage.ts  # addTurnUsage(): cumulative token usage (pure)
+│   │   │   │   ├── conversation.usage.test.ts
+│   │   │   │   ├── chat.schema.ts      # Zod request schema
+│   │   │   │   ├── chat.types.ts       # Request and response types
+│   │   │   │   └── chat.service.tools.test.ts  # Tool round tests
+│   │   │   └── tools/
+│   │   │       ├── tool.registry.ts        # createToolRegistry(): tools with Zod input schemas
+│   │   │       ├── tool.executor.ts        # executeToolCalls(): validate, run, controlled results
+│   │   │       └── calculator.tool.ts      # The "calculate" tool (add, subtract, multiply, divide)
 │   │   ├── integrations/
 │   │   │   └── llm/
 │   │   │       ├── llm.types.ts        # Provider-independent contracts (LlmProvider, TokenUsage, ...)
@@ -294,6 +300,39 @@ Reusable support added in Stage 5. `POST /api/chat` still uses free-form text; n
 - **Failures.** Output that is not JSON (`invalid_json`) or does not match (`schema_mismatch`) becomes an `LlmError`, mapped to `502`. It carries the model and reported usage, which are logged, but never the output. The same applies to answers the provider rejects, such as `MAX_TOKENS` (see [Token accounting](#token-accounting)). A schema that cannot be converted is a bug in our code: it fails before any call. Nothing is retried.
 - **Budget is the caller's responsibility.** `generateStructured()` does not check it. Before calling it, pass `toJsonOutputFormat(schema)` to `selectContext()` as `outputFormat` and handle `fits: false`. The schema, the same one that is sent, is then reserved once, before any history is selected.
 - **Schema limits.** Gemini supports a subset of JSON Schema. String lengths, patterns, `const` (`z.literal()`) and exclusive bounds (`.positive()`) are not on its documented list, and refinements are never part of the JSON Schema. Zod still enforces them afterwards, so describe such rules in the prompt too. Types such as `z.date()` cannot be converted.
+
+### Tool calling
+
+Added in Stage 6. The model can ask the backend to run a tool; the provider never runs one itself. One tool exists: `calculate`.
+
+**Lifecycle** of one user message (`answer()` in `chat.service.ts`), inside the existing per-conversation in-flight guard:
+
+1. Select the context with the tool definitions reserved in the budget, then call the model with `toolChoice: 'auto'`.
+2. A text-only reply is finished as before.
+3. Otherwise, execute every requested call **sequentially**, in the model's order, through `executeToolCalls()`.
+4. Append the model's tool-call turn and the results (always together, after the user message), check the budget again (older turns may be dropped) and call the model a second time with `toolChoice: 'none'`.
+5. Save only the user message and the final text answer, with the **combined usage** of both calls.
+
+At most one tool round and two inferences per message. `calculate` takes a list of numbers (2–100), and its description allows numbers given by the user, retrieved from external sources or determined by the model.
+
+**Known limitation: the final answer can contradict the tool result.** The backend sends the model's tool call and the tool result back correctly, but it cannot make the model use them.
+
+- _Confirmed (live, 2026-12-20, one fresh conversation):_ for "Give me any 3 games and their individual and total prices.", the first inference returned **no text**, only `calculate` with `numbers: [69.99, 39.99, 19.99]`. The tool correctly returned `129.97`. The final answer listed Baldur's Gate 3 $69.99, Hades II $29.99 and Hollow Knight $14.99 with a total of $114.97: two prices differ from the tool call, and the total is the model's own (correct for its prices), not the tool's. Earlier manual tests showed the same pattern.
+- _Confirmed (offline reproduction):_ the second request contains the system prompt, the original user message, the model's tool-call turn (text, thought parts, thought signatures, call ids, part order and unknown fields, with only JSON key order changed) and the result linked by Gemini's call id, with function calling set to `NONE`.
+- _Hypothesis (not verified):_ the model fills in the numbers before it has chosen the items, so the second inference sees prices without names and picks items that roughly fit, correcting prices from its own knowledge. A small model with minimal thinking may make this more likely.
+- Asking the model in the tool description to write its values first did not prevent it. The calculator stays generic and accepts numbers the model determines itself; its description asks the model not to present estimated values as verified facts. Prices from the model's own knowledge are unverified. Reliable totals for model-chosen values need several tool rounds (Stage 7) and real data tools (Stage 8).
+
+**Tools** are registered once in `index.ts`. Each has a name, a description, a Zod input schema and an `execute` function. The schema validates the model's arguments, types `execute` and generates the JSON Schema sent to the model (`io: 'input'`, without `$schema`). Duplicate names and schemas that aren't objects or can't be converted fail at startup.
+
+**Failures are data for the model.** An unknown tool, invalid arguments or a failing tool becomes an error result (`unknown_tool`, `invalid_arguments`, `execution_failed`), and the model then answers the user. Only a `ToolError`'s message is passed on; any other error becomes "The tool failed unexpectedly."
+
+**Gemini.** Tools are sent as `functionDeclarations` with `parametersJsonSchema`, and the choice as `toolConfig.functionCallingConfig.mode` (`auto → AUTO`, `required → ANY`, `none → NONE`). The model's tool-call turn is sent back **exactly as returned** (kept as opaque `providerState`), so thought signatures, call ids and part order are preserved. All results go in one `user` content, in call order; a result carries the call's `id` only if Gemini sent one. Function-call turns without text are valid.
+
+**Budget.** The tool definitions, tool calls and results count as mandatory context, estimated from their serialized JSON (including provider state, so on the high side). If the user's message and tool results can't fit, the request fails with `400` before the next inference.
+
+**Token accounting.** The turn's usage is the sum of both inferences. If either didn't report usage, the whole turn is unreported, never a partial sum. If the turn fails after the first inference, that inference's usage is logged (`LLM usage of an unsaved turn`) but not added to the totals. The usage log has a `toolRound` field with the call counts and the first inference's usage and estimate.
+
+**Verified live (2026-12-20):** Gemini accepted the function declarations and `toolConfig`, returned a function call with its own `id` and no text, and accepted the second request with the unchanged model turn and the function response in a `user` content echoing that `id`. Calls without a Gemini `id` (handled with locally generated ids that are never sent) were not observed live.
 
 ### Conversation state
 
@@ -454,7 +493,7 @@ Stage numbers are stable. Each planned stage lists **learning objectives** (theo
 | Stage | Name                                            | Status  |
 | ----- | ----------------------------------------------- | ------- |
 | 5     | Structured Outputs and Deterministic Validation | In progress |
-| 6     | Manual Tool Calling                             | Planned |
+| 6     | Manual Tool Calling                             | In progress |
 | 7     | Agent Loop and Orchestration                    | Planned |
 | 8     | MCP Integration and Real Game Data              | Planned |
 

@@ -6,14 +6,40 @@ type GeminiTextPart = {
     text: string
 }
 
+type GeminiFunctionCallPart = {
+    functionCall: { name: string; args?: unknown }
+}
+
+type GeminiFunctionResponsePart = {
+    functionResponse: {
+        name: string
+        // Only when Gemini gave the call an id.
+        id?: string
+        response: Readonly<Record<string, unknown>>
+    }
+}
+
 export type GeminiContent = {
     role: 'user' | 'model'
-    parts: GeminiTextPart[]
+    // GeminiResponsePart: a model turn sent back exactly as Gemini returned it.
+    parts: readonly (
+        GeminiTextPart | GeminiFunctionCallPart | GeminiFunctionResponsePart | GeminiResponsePart
+    )[]
 }
+
+export type GeminiFunctionCallingMode = 'AUTO' | 'ANY' | 'NONE'
 
 export type GeminiRequest = {
     system_instruction?: { parts: GeminiTextPart[] }
     contents: GeminiContent[]
+    tools?: {
+        functionDeclarations: {
+            name: string
+            description: string
+            parametersJsonSchema: Readonly<Record<string, unknown>>
+        }[]
+    }[]
+    toolConfig?: { functionCallingConfig: { mode: GeminiFunctionCallingMode } }
     generationConfig?: {
         temperature?: number
         maxOutputTokens?: number
@@ -29,11 +55,24 @@ export type GeminiRequest = {
 // ignored, and fields we can do without are optional, so a missing value is
 // reported as a precise error later (e.g. "incomplete") instead of a schema failure.
 
-const partSchema = z.object({
+// Loose: unknown fields such as thoughtSignature are kept, because a model turn
+// with tool calls must be sent back to Gemini unchanged.
+export const partSchema = z.looseObject({
     text: z.string().optional(),
     // true for the model's internal reasoning ("thought") parts.
     thought: z.boolean().optional(),
+    functionCall: z
+        .looseObject({
+            name: z.string(),
+            // Not always present: Gemini may leave calls without an id.
+            id: z.string().optional(),
+            // Model output: validated later by the tool's own schema.
+            args: z.unknown().optional(),
+        })
+        .optional(),
 })
+
+export type GeminiResponsePart = z.infer<typeof partSchema>
 
 const candidateSchema = z.object({
     content: z

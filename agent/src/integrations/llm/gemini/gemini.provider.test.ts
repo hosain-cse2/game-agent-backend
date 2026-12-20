@@ -197,6 +197,212 @@ describe('createGeminiProvider', () => {
         })
     })
 
+    describe('tool calling', () => {
+        const provider = () => createGeminiProvider({ apiKey: API_KEY, model: MODEL })
+        const TOOL = {
+            name: 'calculate',
+            description: 'Calculates.',
+            parameters: { type: 'object', properties: { a: { type: 'number' } }, required: ['a'] },
+        }
+        const sentBody = async (t: TestContext, request: Partial<LlmRequest>) => {
+            const fetchMock = mockFetch(t, jsonResponse(successBody))
+            await provider().generate({ ...REQUEST, ...request })
+            return getSentRequest(fetchMock).body as Record<string, unknown>
+        }
+        const modelTurn = (parts: unknown[], usageMetadata?: unknown) => ({
+            candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP' }],
+            usageMetadata,
+            modelVersion: 'gemini-test-model-001',
+        })
+
+        it('declares tools natively and maps every tool choice to a Gemini mode', async (t) => {
+            for (const [toolChoice, mode] of [
+                ['auto', 'AUTO'],
+                ['required', 'ANY'],
+                ['none', 'NONE'],
+            ] as const) {
+                const body = await sentBody(t, { tools: [TOOL], toolChoice })
+                assert.deepEqual(body.tools, [
+                    {
+                        functionDeclarations: [
+                            {
+                                name: 'calculate',
+                                description: 'Calculates.',
+                                parametersJsonSchema: TOOL.parameters,
+                            },
+                        ],
+                    },
+                ])
+                assert.deepEqual(body.toolConfig, { functionCallingConfig: { mode } })
+            }
+        })
+
+        it('sends neither tools nor toolConfig without tools', async (t) => {
+            for (const request of [{}, { tools: [], toolChoice: 'auto' as const }]) {
+                const body = await sentBody(t, request)
+                assert.equal('tools' in body, false)
+                assert.equal('toolConfig' in body, false)
+            }
+        })
+
+        it('parses several function calls, keeping order, text and Gemini ids', async (t) => {
+            mockFetch(
+                t,
+                jsonResponse(
+                    modelTurn(
+                        [
+                            { text: 'thinking', thought: true },
+                            { text: 'Let me calculate. ' },
+                            {
+                                functionCall: { id: 'g-1', name: 'calculate', args: { a: 1 } },
+                                thoughtSignature: 'SIG',
+                            },
+                            { functionCall: { name: 'calculate', args: { a: 2 } } },
+                        ],
+                        { promptTokenCount: 5, candidatesTokenCount: 6, totalTokenCount: 11 },
+                    ),
+                ),
+            )
+
+            const response = await provider().generate(REQUEST)
+
+            assert.equal(response.text, 'Let me calculate. ')
+            assert.deepEqual(response.usage, { inputTokens: 5, outputTokens: 6, totalTokens: 11 })
+            assert.deepEqual(response.toolCallMessage?.parts, [
+                { type: 'text', text: 'Let me calculate. ' },
+                {
+                    type: 'tool_call',
+                    toolCall: { id: 'g-1', name: 'calculate', arguments: { a: 1 } },
+                },
+                // No id from Gemini: one is made up, unique within the turn.
+                {
+                    type: 'tool_call',
+                    toolCall: { id: 'call_2', name: 'calculate', arguments: { a: 2 } },
+                },
+            ])
+        })
+
+        it('accepts a turn with only a function call, without text', async (t) => {
+            mockFetch(t, jsonResponse(modelTurn([{ functionCall: { name: 'calculate' } }])))
+            const response = await provider().generate(REQUEST)
+            assert.equal(response.text, '')
+            assert.deepEqual(response.toolCallMessage?.parts, [
+                { type: 'tool_call', toolCall: { id: 'call_1', name: 'calculate', arguments: {} } },
+            ])
+        })
+
+        it('still rejects a malformed function call or a stop other than STOP', async (t) => {
+            mockFetch(
+                t,
+                jsonResponse({ candidates: [{ finishReason: 'MALFORMED_FUNCTION_CALL' }] }),
+            )
+            await assertRejectsWith({
+                kind: 'incomplete',
+                retryable: false,
+                reason: 'MALFORMED_FUNCTION_CALL',
+            })
+        })
+
+        it('rejects a function call without a name as an invalid response', async (t) => {
+            mockFetch(t, jsonResponse(modelTurn([{ functionCall: { args: {} } }])))
+            await assertRejectsWith({ kind: 'invalid_response', retryable: false })
+        })
+
+        it('sends the model turn back unchanged, then all results in one content', async (t) => {
+            const rawParts = [
+                { text: 'thinking', thought: true, thoughtSignature: 'SIG-0' },
+                {
+                    functionCall: { id: 'g-1', name: 'calculate', args: { a: 1 } },
+                    thoughtSignature: 'SIG-1',
+                },
+                { functionCall: { name: 'calculate', args: { a: 2 } } },
+            ]
+            mockFetch(t, jsonResponse(modelTurn(rawParts)))
+            const first = await provider().generate(REQUEST)
+            const toolCallMessage = first.toolCallMessage
+            assert.ok(toolCallMessage)
+            t.mock.restoreAll()
+
+            const body = await sentBody(t, {
+                messages: [
+                    ...REQUEST.messages,
+                    toolCallMessage,
+                    {
+                        role: 'tool',
+                        results: [
+                            { toolCallId: 'g-1', name: 'calculate', output: { result: 1 } },
+                            {
+                                toolCallId: 'call_2',
+                                name: 'calculate',
+                                output: { error: { code: 'invalid_arguments', message: 'Bad' } },
+                            },
+                        ],
+                    },
+                ],
+            })
+
+            assert.deepEqual((body.contents as unknown[]).slice(-2), [
+                { role: 'model', parts: rawParts },
+                {
+                    role: 'user',
+                    parts: [
+                        {
+                            functionResponse: {
+                                name: 'calculate',
+                                id: 'g-1',
+                                response: { result: 1 },
+                            },
+                        },
+                        // The made-up id is never sent to Gemini.
+                        {
+                            functionResponse: {
+                                name: 'calculate',
+                                response: { error: { code: 'invalid_arguments', message: 'Bad' } },
+                            },
+                        },
+                    ],
+                },
+            ])
+        })
+
+        it('rebuilds a tool call message that has no provider state', async (t) => {
+            const body = await sentBody(t, {
+                messages: [
+                    {
+                        role: 'assistant',
+                        parts: [
+                            { type: 'text', text: 'Hi' },
+                            {
+                                type: 'tool_call',
+                                toolCall: { id: 'x', name: 'calculate', arguments: { a: 1 } },
+                            },
+                        ],
+                    },
+                ],
+            })
+            assert.deepEqual(body.contents, [
+                {
+                    role: 'model',
+                    parts: [
+                        { text: 'Hi' },
+                        { functionCall: { name: 'calculate', args: { a: 1 } } },
+                    ],
+                },
+            ])
+        })
+
+        it('refuses provider state it did not create, before calling Gemini', async (t) => {
+            const fetchMock = mockFetch(t, jsonResponse(successBody))
+            await assert.rejects(
+                provider().generate({
+                    messages: [{ role: 'assistant', parts: [], providerState: 'not parts' }],
+                }),
+                /invalid provider state/,
+            )
+            assert.equal(fetchMock.mock.callCount(), 0)
+        })
+    })
+
     describe('HTTP errors', () => {
         for (const status of [429, 500, 502, 503, 504]) {
             it(`classifies HTTP ${status} as retryable`, async (t) => {

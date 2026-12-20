@@ -35,3 +35,20 @@ export const addTurnUsage = (
                   unreportedTurns: current.unreportedTurns,
               },
     )
+
+// Usage of one user interaction that needed several inferences. Unknown if any of
+// them reported no usage: a partial sum is never presented as complete.
+export const combineUsage = (
+    usages: readonly (TokenUsage | undefined)[],
+): TokenUsage | undefined => {
+    let total: TokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 }
+    for (const usage of usages) {
+        if (usage === undefined) return undefined
+        total = {
+            inputTokens: total.inputTokens + usage.inputTokens,
+            outputTokens: total.outputTokens + usage.outputTokens,
+            totalTokens: total.totalTokens + usage.totalTokens,
+        }
+    }
+    return total
+}
