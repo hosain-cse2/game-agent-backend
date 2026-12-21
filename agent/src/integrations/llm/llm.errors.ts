@@ -12,6 +12,8 @@ export type LlmErrorKind =
     // Structured output only, raised by generateStructured() after a successful call:
     | 'invalid_json' // the answer was not valid JSON
     | 'schema_mismatch' // the answer was JSON but did not match the caller's schema
+    // Agent loop only: the tool calls and results so far no longer fit the input budget.
+    | 'context_limit'
 
 // Metadata of an inference whose answer was rejected, so its token usage isn't lost.
 type InferenceMetadata = Pick<LlmResponse, 'model' | 'usage'>

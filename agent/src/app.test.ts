@@ -395,6 +395,12 @@ describe('API', () => {
                 status: 502,
                 message: FAILED,
             },
+            // Tool results outgrew the budget: not the user's fault, so not a 400.
+            {
+                error: new LlmError({ kind: 'context_limit', retryable: false }),
+                status: 502,
+                message: FAILED,
+            },
         ]
 
         for (const { error, status, message } of cases) {

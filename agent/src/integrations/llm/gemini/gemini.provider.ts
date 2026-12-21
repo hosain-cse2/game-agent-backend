@@ -162,9 +162,12 @@ const postToGemini = async (
     url: string,
     apiKey: string,
     payload: GeminiRequest,
+    callerSignal: AbortSignal | undefined,
 ): Promise<unknown> => {
     // One signal covers the whole exchange: connecting, waiting and reading the body.
-    const signal = AbortSignal.timeout(GEMINI_TIMEOUT_MS)
+    // The caller's signal (e.g. an overall deadline) can end it earlier.
+    const timeout = AbortSignal.timeout(GEMINI_TIMEOUT_MS)
+    const signal = callerSignal === undefined ? timeout : AbortSignal.any([timeout, callerSignal])
 
     let response: Response
     try {
@@ -304,7 +307,7 @@ export const createGeminiProvider = ({ apiKey, model }: GeminiProviderConfig): L
     const url = `${GEMINI_API_URL}/${encodeURIComponent(model)}:generateContent`
 
     const generate = async (request: LlmRequest): Promise<LlmResponse> => {
-        const data = await postToGemini(url, apiKey, toGeminiRequest(request))
+        const data = await postToGemini(url, apiKey, toGeminiRequest(request), request.signal)
         return toLlmResponse(data, model)
     }
 

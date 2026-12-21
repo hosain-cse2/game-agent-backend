@@ -61,7 +61,9 @@ export type LlmToolOutput =
     | { readonly result: JsonValue }
     | {
           readonly error: {
-              readonly code: 'unknown_tool' | 'invalid_arguments' | 'execution_failed'
+              // 'tool_call_limit': not executed, because it would exceed the call limit.
+              readonly code:
+                  'unknown_tool' | 'invalid_arguments' | 'execution_failed' | 'tool_call_limit'
               readonly message: string
           }
       }
@@ -99,6 +101,9 @@ export type LlmRequest = {
     tools?: readonly LlmToolDefinition[]
     // Defaults to the provider's default ('auto' for Gemini). Ignored without tools.
     toolChoice?: LlmToolChoice
+    // Ends the request early, e.g. at an overall deadline. Providers combine it with
+    // their own timeout; an AbortSignal.timeout() abort becomes a 'timeout' LlmError.
+    signal?: AbortSignal
 }
 
 // Token counts as reported by the provider for one inference. totalTokens is the
