@@ -2,7 +2,7 @@
 
 > A learning-first agentic AI backend for intelligent game discovery and personalized gaming assistance.
 
-**Status:** Stage 6 (Native Tool Calling) completed; Stages 4D and 5 in progress — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP server | **Language:** TypeScript
+**Status:** Stage 7 (Agent Loop) completed; Stages 4D and 5 in progress — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP server | **Language:** TypeScript
 
 ## 1. Project vision
 
@@ -26,10 +26,11 @@ The initial target is a small end-to-end prototype within one week of focused le
 | 4D    | Context Engineering           | **In progress** (implemented; 4D.6 validation partly done) |
 | 5     | Structured Outputs            | **In progress** (reusable support; no feature uses it yet) |
 | 6     | Native Tool Calling           | Completed                                                 |
+| 7     | Agent Loop                    | Completed                                                 |
 
-**Implemented today:** a React chat UI (separate repository) talks to `POST /api/chat`, which answers multi-turn conversations with Gemini through a provider-independent `LlmProvider`. Conversation history and cumulative token usage are server-owned and kept **in memory**; each request sends only the newest complete turns that fit an estimated input token budget. The model can call one generic backend tool (`calculate`) in a single tool round per message. Requests and LLM responses are validated at runtime, and failures map to safe, classified error responses.
+**Implemented today:** a React chat UI (separate repository) talks to `POST /api/chat`, which answers multi-turn conversations with Gemini through a provider-independent `LlmProvider`. Conversation history and cumulative token usage are server-owned and kept **in memory**; each request sends only the newest complete turns that fit an estimated input token budget. The model can call one generic backend tool (`calculate`) inside a bounded agent loop: up to 5 inferences, 10 executed tool calls and 50 seconds per message. Requests and LLM responses are validated at runtime, and failures map to safe, classified error responses.
 
-**Not implemented yet:** summarization, retries, features that use structured outputs, external tools (only a calculator exists), the Agent Loop, MCP, persistence, memory, RAG, authentication and deployment. Stages 4E–13 are listed in the [roadmap](#10-learning-and-implementation-roadmap).
+**Not implemented yet:** summarization, retries, features that use structured outputs, external tools (only a calculator exists), AI frameworks, MCP, persistence, memory, RAG, authentication and deployment. The remaining stages are listed in the [roadmap](#10-learning-and-implementation-roadmap).
 
 ## 3. Learning objectives and philosophy
 
@@ -49,7 +50,7 @@ The initial target is a small end-to-end prototype within one week of focused le
 
 - **Theory before implementation.** Understand a concept before building it.
 - **One learning milestone at a time.** Finish, verify and document a stage before starting the next.
-- **Mechanisms before frameworks.** Implement a small manual version of each core agentic AI capability before introducing abstractions such as LangChain, LangGraph or Spring AI. Framework evaluation is a later learning exercise, not an initial dependency.
+- **Mechanisms before frameworks.** Implement a small manual version of each core agentic AI capability before introducing abstractions such as LangChain, LangGraph or Spring AI. The fundamentals were built manually in Stages 1–7; LangChain and LangGraph follow in Stages 8 and 9 to reduce custom implementation complexity.
 - **Relate each milestone to framework abstractions,** so the manual version explains what the framework does.
 - **Deterministic application behavior around probabilistic LLM outputs.** The backend decides; the model proposes.
 - **KISS, YAGNI and SOLID.** Avoid premature abstractions and unnecessary infrastructure.
@@ -77,11 +78,13 @@ flowchart LR
     subgraph AGENT_APP["Agent application: agent/"]
         API["Express app<br/>CORS, 32kb JSON limit"] --> ROUTE["Chat router + controller<br/>Zod request validation"]
         ROUTE --> SVC["ChatService<br/>server-owned history<br/>per-conversation in-flight guard"]
-        SVC <-->|"full history in,<br/>selected context out"| CTXSEL["selectContext()<br/>token budget, sliding window<br/>pure function"]
+        SVC -->|"stored history +<br/>user message"| AGT["AgentExecutor<br/>bounded tool loop<br/>limits, deadline, metrics"]
+        AGT <-->|"full history in,<br/>selected context out<br/>(before every inference)"| CTXSEL["selectContext()<br/>token budget, sliding window<br/>pure function"]
+        AGT -->|"tool calls"| TOOLS["Tool registry + executor<br/>Zod-validated arguments"]
         CTXSEL --> EST["Token estimator<br/>local, approximate"]
         SVC -->|"addTurnUsage()"| USAGE["Cumulative ConversationUsage<br/>pure function, no service"]
         SVC -->|"messages + usage<br/>saved together"| STORE[("ConversationStore<br/>in-memory Map, frozen copies")]
-        SVC <-->|"LlmRequest: selected context<br/>LlmResponse: text + TokenUsage"| PORT["LlmProvider<br/>provider-independent interface"]
+        AGT <-->|"LlmRequest: selected context + deadline signal<br/>LlmResponse: text or tool calls + TokenUsage"| PORT["LlmProvider<br/>provider-independent interface"]
         GEM["GeminiProvider<br/>Zod response validation<br/>maps to LlmResponse + TokenUsage"] -.->|implements| PORT
         SVC --> LOG["Usage log<br/>console.info, 8-char ID"]
         ROUTE -.->|"ZodError, HttpError, LlmError"| ERR["Central error handler<br/>safe JSON errors"]
@@ -92,8 +95,8 @@ flowchart LR
 
 How to read it:
 
-- **One request:** the controller validates the body, then `ChatService` loads the conversation, guards it against concurrent requests (`409`), selects the turns that fit the input budget, sends only those to the `LlmProvider` and, only after a successful reply, adds the new turn to the **complete** stored history and saves it with the updated `ConversationUsage` in one `update()`.
-- **Token usage** flows from Gemini's `usageMetadata` → `GeminiProvider` (validated, mapped to `TokenUsage`) → `ChatService` → `addTurnUsage()` → `ConversationStore`. It is logged, never returned to the client.
+- **One request:** the controller validates the body, then `ChatService` loads the conversation and guards it against concurrent requests (`409`). The `AgentExecutor` selects the turns that fit the input budget, sends only those to the `LlmProvider`, runs any requested tools and repeats until the model answers or a limit forces a final answer. Only after a successful reply does `ChatService` add the new turn to the **complete** stored history and save it with the updated `ConversationUsage` in one `update()`.
+- **Token usage** flows from Gemini's `usageMetadata` → `GeminiProvider` (validated, mapped to `TokenUsage`) → `AgentExecutor` (summed over the run's inferences) → `ChatService` → `addTurnUsage()` → `ConversationStore`. It is logged, never returned to the client.
 - **Errors** from validation, the service or the provider are thrown and turned into safe JSON responses by the central error handler (the dotted arrow covers errors raised anywhere in the request).
 - **Composition root:** `index.ts` validates the environment, creates the `GeminiProvider` and the `ConversationStore` once and injects them into `createApp()`. It is the only file that knows Gemini is in use.
 
@@ -153,7 +156,7 @@ This diagram shows **responsibilities**, not the current implementation and not 
 - Two separate Git repositories: frontend and backend.
 - The Agent application is a **modular monolith**; the MCP server will be a separately runnable and deployable application inside the backend repository.
 - **Provider-independent LLM integration:** features depend on `LlmProvider` and provider-independent types (`LlmMessage`, `LlmResponse`, `TokenUsage`), never on Gemini directly.
-- **Manual implementation before AI framework adoption.**
+- **Manual implementation before AI framework adoption.** Done for the fundamentals (Stages 1–7); frameworks are introduced from Stage 8.
 - **Functional-first architecture with explicit dependency injection:** factory functions and closures, dependencies passed in manually (no DI framework), one composition root (`index.ts`). Classes only where they add something, such as `LlmError` and `HttpError` for `instanceof` checks.
 - **KISS, YAGNI and SOLID.** New modules are created only when an implementation requires them.
 
@@ -201,6 +204,7 @@ The MCP server owns game-provider integration and tool input/output validation. 
 | CORS                 | `cors` middleware, origin from `CORS_ORIGIN`                                                                    | In use                         |
 | Quality              | ESLint, type-aware linting, Prettier, TypeScript                                                                | In use                         |
 | Testing              | Node's built-in `node:test`, run through `tsx`                                                                  | In use                         |
+| AI frameworks        | LangChain and LangGraph (TypeScript)                                                                            | Planned (Stages 8–9)           |
 | MCP                  | Official TypeScript MCP SDK                                                                                     | Planned                        |
 | Persistence          | PostgreSQL                                                                                                      | Proposed; finalize when needed |
 | Vector storage       | pgvector                                                                                                        | Proposed; finalize with RAG    |
@@ -224,6 +228,9 @@ game-agent-backend/
 │   │   │   ├── env.ts            # Validates environment variables at startup
 │   │   │   └── env.test.ts
 │   │   ├── core/
+│   │   │   ├── logging/
+│   │   │   │   ├── logger.ts         # createLogger(): console with an optional debug level
+│   │   │   │   └── logger.test.ts
 │   │   │   └── errors/
 │   │   │       ├── error-handler.ts  # 404 handler and central error handler
 │   │   │       └── http-error.ts     # HttpError: expected client errors (400, 404, 409)
@@ -231,7 +238,7 @@ game-agent-backend/
 │   │   │   ├── chat/
 │   │   │   │   ├── chat.routes.ts      # createChatRouter(chatService): POST /api/chat
 │   │   │   │   ├── chat.controller.ts  # createPostChat(chatService): validates, replies
-│   │   │   │   ├── chat.service.ts     # createChatService(): history, context, LLM call, in-flight guard, usage
+│   │   │   │   ├── chat.service.ts     # createChatService(): history, in-flight guard, persistence, usage
 │   │   │   │   ├── chat.service.test.ts
 │   │   │   │   ├── context.config.ts   # ContextConfig: defaults, validation, effective budget
 │   │   │   │   ├── context.config.test.ts
@@ -245,7 +252,10 @@ game-agent-backend/
 │   │   │   │   ├── conversation.usage.test.ts
 │   │   │   │   ├── chat.schema.ts      # Zod request schema
 │   │   │   │   ├── chat.types.ts       # Request and response types
-│   │   │   │   └── chat.service.tools.test.ts  # Tool round tests
+│   │   │   │   └── chat.service.tools.test.ts  # Tool calling through the chat service
+│   │   │   ├── agent/
+│   │   │   │   ├── agent.executor.ts       # createAgentExecutor(): bounded loop, limits, deadline, metrics
+│   │   │   │   └── agent.executor.test.ts
 │   │   │   └── tools/
 │   │   │       ├── tool.registry.ts        # createToolRegistry(): tools with Zod input schemas
 │   │   │       ├── tool.executor.ts        # executeToolCalls(): validate, run, controlled results
@@ -305,19 +315,11 @@ Reusable support added in Stage 5. `POST /api/chat` still uses free-form text; n
 
 Added in Stage 6. The model can ask the backend to run a tool through Gemini's native function calling; the provider never runs a tool itself. One generic tool exists: `calculate`.
 
-**Lifecycle** of one user message (`answer()` in `chat.service.ts`), inside the existing per-conversation in-flight guard:
-
-1. Select the context with the tool definitions reserved in the budget, then call the model with `toolChoice: 'auto'`.
-2. A text-only reply is finished as before.
-3. Otherwise, execute every requested call **sequentially**, in the model's order, through `executeToolCalls()`.
-4. Append the model's tool-call turn and the results (always together, after the user message), check the budget again (older turns may be dropped) and call the model a second time with `toolChoice: 'none'`.
-5. Save only the user message and the final text answer, with the **combined usage** of both calls.
-
-At most one tool round and two inferences per message. A tool call in the second reply is rejected (`502`). Tool calls and results are never stored in the conversation.
+Tool calls are run by the agent loop (see [Agent loop](#agent-loop)). Tool calls and results are never stored in the conversation.
 
 **Tool registry and validation** (`features/tools`). Tools are registered once in `index.ts`. Each has a name, a description, a Zod input schema and an `execute` function. The schema validates the model's arguments, types `execute` and generates the JSON Schema sent to the model (`io: 'input'`, without `$schema`). Duplicate names, schemas that aren't objects or can't be converted, and tools with their own `context` argument fail at startup. Tools are provider-independent: they never see Gemini structures.
 
-**Tool-call context.** The registry adds a required `context` string to **every** tool's parameters: a short statement of the call's purpose, the selected items, which value belongs to which item, and any assumptions or estimates. The registry validates it (non-empty after trimming) and removes it before the tool runs, so tools never handle it. It exists because the final answer comes from a second inference that sees only what the first one wrote: the tool call, with its context, followed by the result. The context is not repeated in the result. Example:
+**Tool-call context.** The registry adds a required `context` string to **every** tool's parameters: a short statement of the call's purpose, the selected items, which value belongs to which item, and any assumptions or estimates. The registry validates it (non-empty after trimming) and removes it before the tool runs, so tools never handle it. It exists because each later inference sees only what earlier ones wrote: the tool call, with its context, followed by the result. The context is not repeated in the result. Example:
 
 ```json
 {
@@ -333,11 +335,11 @@ At most one tool round and two inferences per message. A tool call in the second
 
 **Gemini.** Tools are sent as `functionDeclarations` with `parametersJsonSchema`, and the choice as `toolConfig.functionCallingConfig.mode` (`auto → AUTO`, `required → ANY`, `none → NONE`). The model's tool-call turn is sent back unchanged (kept as opaque `providerState`), so thought signatures, call ids, part order and unknown fields are preserved; only JSON key order may differ. All results go in one `user` content, in call order; a result carries the call's `id` only if Gemini sent one. Function-call turns without text are valid.
 
-**Budget.** The tool definitions, tool calls and results count as mandatory context, estimated from their serialized JSON (including provider state, so on the high side). If the user's message and tool results can't fit, the request fails with `400` before the next inference.
+**Budget.** The tool definitions, tool calls and results count as mandatory context, estimated from their serialized JSON (including provider state, so on the high side). See [Agent loop](#agent-loop) for what happens when they no longer fit.
 
-**Token accounting.** The turn's usage is the sum of both inferences. If either didn't report usage, the whole turn is unreported, never a partial sum. If the turn fails after the first inference, that inference's usage is logged (`LLM usage of an unsaved turn`) but not added to the totals. The usage log has a `toolRound` field with the call counts and the first inference's usage and estimate. Rejected answers keep their usage on `LlmError.inference`.
+**Token accounting.** See [Agent loop](#agent-loop).
 
-**Live validation (2026-12-20).** Gemini accepted the declarations and `toolConfig`, returned function calls with its own `id`, and accepted the unchanged model turn followed by function responses in a `user` content. Before the `context` argument, the final answer repeatedly contradicted the tool when the model chose the values itself: the first inference returned only a call with guessed numbers and no text, and the second chose items and prices that didn't match. With the `context` argument and the current system prompt, three fresh conversations (6 calls: RPG games with estimated prices, user-provided prices, estimated household expenses) each produced a context linking items to values, and each final answer kept those items, values and the tool's total and labelled estimates as such.
+**Live validation (2026-12-20, Stage 6, single tool round).** Gemini accepted the declarations and `toolConfig`, returned function calls with its own `id`, and accepted the unchanged model turn followed by function responses in a `user` content. Before the `context` argument, the final answer repeatedly contradicted the tool when the model chose the values itself: the first inference returned only a call with guessed numbers and no text, and the second chose items and prices that didn't match. With the `context` argument and the current system prompt, three fresh conversations (6 calls: RPG games with estimated prices, user-provided prices, estimated household expenses) each produced a context linking items to values, and each final answer kept those items, values and the tool's total and labelled estimates as such.
 
 **Counterexample (live, 2026-12-20, manual test after the three above).** "Give me any 4 games and their individual price and then total price", as the second message of a conversation. The first inference returned no text and `calculate` with `numbers: [19.99, 59.99, 29.99, 39.99]` and the context `"Total price of four games"`, which names no items. The tool correctly returned `149.96`. The final answer listed Hades ~$19.99, Baldur's Gate 3 ~$59.99, It Takes Two ~$39.99 and Stardew Valley ~$14.99 with a total of $134.96: one value differs from the tool call, and the total is the model's own, not the tool's. The context passed validation because it was non-empty. Three successes and one failure show that the `context` argument makes consistency more likely, not certain.
 
@@ -345,21 +347,81 @@ At most one tool round and two inferences per message. A tool call in the second
 
 | Concern | Status | Notes |
 | --- | --- | --- |
-| Context validation and preservation | **Deterministic** | Every call has a non-empty `context` or is rejected; the call, with its context, and the result reach the second inference unchanged |
+| Context validation and preservation | **Deterministic** | Every call has a non-empty `context` or is rejected; the call, with its context, and the result reach every later inference unchanged |
 | Context completeness | Probabilistic | Nothing checks that the context names the items or links them to values (the counterexample's context didn't) |
 | Adherence to tool results | Probabilistic | The model is told to treat results as authoritative but can ignore them |
 | Factual grounding | Not provided | Values chosen by the model (for example prices) come from its own knowledge and are unverified |
 | Final-answer consistency | Not guaranteed | The answer can contradict the tool call and result; no output validation exists yet |
 
-Checking whether the context contains the call's numbers was considered and rejected: it wouldn't prove meaningful item-value links or a consistent final answer. Stronger output validation and deterministic control belong to the reliability stage.
+Checking whether the context contains the call's numbers was considered and rejected: it wouldn't prove meaningful item-value links or a consistent final answer. Stronger output validation and deterministic control belong to Stage 14.
 
 **Current limitations:**
 
-- One tool round; multi-step calculations that need a previous result require the Agent Loop (Stage 7).
-- Values chosen by the model (for example prices) come from its own knowledge and are unverified until real data tools exist (Stage 8).
+- Values chosen by the model (for example prices) come from its own knowledge and are unverified until real data tools exist (Stage 10).
 - The context can be vague (see the counterexample) or list items and values only by order (Test 1), so links between items and values are not guaranteed.
 - The final answer can contradict the tool result; this is not validated.
 - Calls without a Gemini `id` (handled with locally generated ids that are never sent) were not observed live.
+
+### Agent loop
+
+Added in Stage 7. `AgentExecutor` (`features/agent/agent.executor.ts`) handles one user message: it calls the model, executes the requested tools, feeds the results back and repeats until the model answers or a limit forces an answer. It knows nothing about HTTP or conversation storage: `ChatService` passes it the stored history and the user message, and keeps the in-flight guard, persistence and cumulative usage. All execution state (tool calls, results, counters, metrics) lives inside one `run()` and is discarded afterwards.
+
+**Limits** (`DEFAULT_AGENT_LIMITS`, validated when the app is built):
+
+| Limit | Value | Meaning |
+| --- | --- | --- |
+| `maxInferences` | 5 | Inferences per message, including the final answer |
+| `maxToolCalls` | 10 | Tool calls **executed** per message |
+| `maxDurationMs` | 50 000 | Whole run; each Gemini request keeps its own 45 s timeout, and the frontend times out at 60 s |
+
+**One iteration:**
+
+1. Check the deadline and choose the tool choice: `none` for the last permitted inference, once 10 calls have been executed, or after a rejected batch; otherwise `auto`.
+2. Select the context again. Older turns are dropped first; the user message and every tool call and result of this run are always kept, in order. Stored history is never changed.
+3. Call the model with the run's deadline signal.
+4. A text answer ends the run. Tool calls despite tool choice `none` fail the run (`502`, `UNEXPECTED_TOOL_CALL`).
+5. Otherwise run the calls sequentially, in the model's order, and append the model's tool-call turn (unchanged, with its `providerState`) and the results. Tool failures become error results for the model, as in Stage 6.
+
+**Oversized batch.** If one response asks for more calls than the remaining allowance, the whole batch is rejected: no call runs, every call gets a `tool_call_limit` error result with its own id, and the next inference uses `none`. These calls count as requested, not executed.
+
+**Deadline.** One `AbortSignal.timeout(50 000)` per run is passed as `LlmRequest.signal`. The Gemini provider combines it with its own 45-second timeout through `AbortSignal.any()`, so an expiring deadline aborts the running request. The executor also checks the deadline before each inference and after each inference and tool batch. Tools can't be cancelled yet, so a slow tool is only detected after it finishes. A run past the deadline fails with the existing timeout error (`504`), even if the late inference produced an answer.
+
+**Context overflow mid-loop.** A user message that is too long before any tool call still fails with `400`. If the run's own tool calls and results stop fitting, it fails with `LlmError` kind `context_limit` (`502`, "The assistant couldn't generate a response.") instead of blaming the user's message. Tool messages are never dropped or summarized. No final `none` inference is attempted in that case because it would be the same size: `none` requests still declare the tools, which Gemini needs in order to accept earlier tool-call turns.
+
+**Token accounting.** The turn's usage is the sum of every inference in the run. If any of them didn't report usage, the whole turn is unreported, never a partial sum. Only saved turns are added to the conversation's totals, exactly once, by `ChatService`. When a run fails, the known usage of every inference, including a failed inference's usage carried on `LlmError.inference`, is logged as `LLM usage of an unsaved turn` with per-inference details.
+
+**Metrics.** When the model called tools, the `LLM usage` log has an `agent` field (text-only turns log exactly as before):
+
+| Field | Meaning |
+| --- | --- |
+| `inferences` | Inferences in the run |
+| `toolRounds` | Inferences that asked for tools (executed or rejected) |
+| `requestedToolCalls` | Calls the model asked for |
+| `executedToolCalls` | Calls that ran (rejected batches excluded) |
+| `failedToolCalls` | Executed calls that returned an error result |
+| `stopReason` | `final_answer`: the model answered while it could still call tools. `inference_limit` or `tool_call_limit`: the answer was forced with tool choice `none` |
+| `perInference` | Per inference: tool choice, estimated input tokens, usage (or `unreported`), outcome and the call counts above |
+
+**Debugging tool calls.** With `LOG_LEVEL=debug`, every call logs `Tool call requested` (inference, tool round, call id, name, arguments with `context`) and `Tool call result` (the same ids, `status`, the result or error, and `durationMs` if it was executed). `status` is `success`, `failed` (executed, but returned an error) or `rejected` (never executed). If the deadline has passed before a batch starts, its requests have no result lines. Arguments and results can contain user data, so use this for local development only. Fields with sensitive names (such as `apiKey` or `password`) are redacted, but a secret inside ordinary text is not detected. Provider state and whole requests or responses are never logged.
+
+**Known limitations:**
+
+- The final answer can contradict the tool results; nothing checks it.
+- Tools can't be cancelled, and a run that passes the deadline loses its answer.
+- Token estimates for tool messages run high, so `context_limit` can occur earlier than strictly necessary.
+- Not included: retries or fallbacks, detection of repeated tool calls, context summarization and persistent agent state.
+
+**Live validation (2026-12-21, `gemini-3.5-flash-lite`).** One user turn asked for the total price of 7 games at €39.99 and then a 15% discount on that total, in two dependent calculations. The run used 3 inferences and 2 tool rounds, and both tool calls succeeded:
+
+| Inference | Tool call | Result | Input / output / total tokens |
+| --- | --- | --- | --- |
+| 1 | `multiply [7, 39.99]` | `279.93` | 442 / 44 / 486 |
+| 2 | `multiply [279.93, 0.85]` | `237.9405` | 519 / 43 / 562 |
+| 3 | none: final answer (`stopReason: final_answer`) | | 601 / 33 / 634 |
+
+The second call used the first call's result. The final answer, checked manually in the chat, was correct. The turn and the new conversation's cumulative usage were both 1562 / 120 / 1682, the exact sum of the three inferences.
+
+**Automated tests only (fake LLM, not validated live):** the inference and tool-call limits, oversized batch rejection, the 50-second deadline, `context_limit`, recoverable tool errors inside the loop and usage logging of failed runs. One successful live run shows that the loop works with Gemini, not that the model always chooses the right steps.
 
 ### Conversation state
 
@@ -471,7 +533,7 @@ The LLM is a probabilistic component. Never assume that valid-looking model outp
 
 ## 10. Learning and implementation roadmap
 
-Stage numbers are stable. Each planned stage lists **learning objectives** (theory to understand), a **minimum deliverable** (what we commit to build) and **optional** enhancements (only if justified). The exact scope of a stage is confirmed when it begins.
+Stages 8–15 were reordered and renumbered after Stage 7. Each planned stage lists **learning objectives** (theory to understand), a **minimum deliverable** (what we commit to build) and **optional** enhancements (only if justified). The exact scope of a stage is confirmed when it begins.
 
 ### Phase I — Application and LLM Fundamentals
 
@@ -499,7 +561,7 @@ Stage numbers are stable. Each planned stage lists **learning objectives** (theo
 | 4F    | Verification and Framework Comparison | Planned     |
 
 - **4A — Multi-turn LLM Communication.** Delivered: the full ordered history is sent to the stateless `LlmProvider` on every call (bounded since 4D); the frontend continues conversations. Learned: LLM statelessness, message roles, history replay.
-- **4B — Conversation State Management (in-memory).** Delivered: server-owned history keyed by `conversationId`, in-memory `ConversationStore` with frozen copies, `404` for unknown IDs, per-conversation in-flight guard (`409`); the frontend sends `conversationId` back. Durable persistence is Stage 9.
+- **4B — Conversation State Management (in-memory).** Delivered: server-owned history keyed by `conversationId`, in-memory `ConversationStore` with frozen copies, `404` for unknown IDs, per-conversation in-flight guard (`409`); the frontend sends `conversationId` back. Durable persistence is Stage 11.
 - **4C — Tokens and Token Accounting.** Delivered: provider-independent `TokenUsage`, cumulative per-conversation `ConversationUsage`, usage logging with a shortened ID, verified model limits. Learned: tokenization, context windows, cumulative token growth, model capacity vs. application limits.
 - **4D — Context Engineering (in progress).**
   - Learning objectives: context engineering fundamentals; context composition and prioritization; context windows vs. application token budgets; sliding windows; message trimming; summarization strategies; context selection.
@@ -521,8 +583,7 @@ Stage numbers are stable. Each planned stage lists **learning objectives** (theo
 | ----- | ----------------------------------------------- | ------- |
 | 5     | Structured Outputs and Deterministic Validation | In progress |
 | 6     | Manual Tool Calling                             | Completed   |
-| 7     | Agent Loop and Orchestration                    | Planned |
-| 8     | MCP Integration and Real Game Data              | Planned |
+| 7     | Agent Loop and Orchestration                    | Completed   |
 
 - **5 — Structured Outputs and Deterministic Validation.**
   - Learning objectives: probabilistic vs. deterministic behavior; structured outputs; JSON schemas; constrained generation; runtime schema validation; deterministic business rules; invalid-output recovery; error handling and bounded re-prompting.
@@ -534,37 +595,58 @@ Stage numbers are stable. Each planned stage lists **learning objectives** (theo
 - **7 — Agent Loop and Orchestration.**
   - Learning objectives: manual Agent Loop (`LLM → tool request → validation → execution → tool result → LLM`), execution state, termination conditions, maximum iterations, execution time and tool-call limits, failure handling.
   - Minimum deliverable: a bounded manual loop that feeds tool results back through context composition.
-- **8 — MCP Integration and Real Game Data.**
+  - Delivered: a provider-independent `AgentExecutor` with inference, tool-call and duration limits, a forced final answer, all-or-nothing rejection of oversized batches, a deadline propagated to Gemini, context selection before every inference, summed token usage, per-inference metrics and tool-call debug logging. Validated live with two dependent tool rounds (see [Agent loop](#agent-loop)).
+
+### Phase IV — Frameworks and External Tools
+
+| Stage | Name                         | Status  |
+| ----- | ---------------------------- | ------- |
+| 8     | LangChain                    | Planned |
+| 9     | LangGraph                    | Planned |
+| 10    | Model Context Protocol (MCP) | Planned |
+
+LangChain and LangGraph come now, after the fundamentals were implemented manually, to reduce custom implementation complexity.
+
+- **8 — LangChain.**
+  - Learning objectives: model, message, tool and structured output abstractions, and how they map to the manual implementation.
+  - Minimum deliverable: selected custom components replaced by LangChain where that reduces complexity, with the public API unchanged.
+- **9 — LangGraph.**
+  - Learning objectives: graphs, nodes, edges, state, checkpoints and execution control.
+  - Minimum deliverable: the agent loop on LangGraph, compared with the manual `AgentExecutor` (limits, deadline, token accounting).
+  - Optional: compare with Spring AI and enterprise agent platforms.
+- **10 — Model Context Protocol (MCP).**
   - Learning objectives: MCP architecture and protocol, MCP client and server, tool discovery, tool invocation, transport selection.
   - Minimum deliverable: the separate MCP server application with real external game data, used by the agent through an MCP client.
 
-### Phase IV — Memory, Knowledge and Personalization
+### Phase V — Memory, Knowledge and Agent Architecture
 
 | Stage | Name                                 | Status  |
 | ----- | ------------------------------------ | ------- |
-| 9     | Persistence and Memory               | Planned |
-| 10    | Retrieval-Augmented Generation (RAG) | Planned |
-| 11    | Personalized AI Agent                | Planned |
+| 11    | Memory                               | Planned |
+| 12    | Retrieval-Augmented Generation (RAG) | Planned |
+| 13    | Advanced Agent Architecture          | Planned |
 
-- **9 — Persistence and Memory.**
+- **11 — Memory.**
   - Learning objectives: persistent storage, durable conversation history, watchlist operations, user preferences, persistent memory, memory retrieval and context injection, user identity and ownership where needed.
   - Minimum deliverable: durable conversations and watchlist, and minimal persistent preferences injected into context.
-- **10 — Retrieval-Augmented Generation (RAG).**
+- **12 — Retrieval-Augmented Generation (RAG).**
   - Learning objectives: document ingestion, chunking, embeddings, vector storage, semantic search, retrieval, context augmentation.
-  - Minimum deliverable: one minimal end-to-end manual RAG flow.
-- **11 — Personalized AI Agent.**
-  - Learning objectives: combining tools, conversation history, memory and RAG.
-  - Minimum deliverable: personalized game recommendations as structured responses, validated response blocks and game cards in the conversational UI, and deterministic watchlist operations.
+  - Minimum deliverable: one minimal end-to-end RAG flow.
+- **13 — Advanced Agent Architecture.**
+  - Learning objectives: combining tools, conversation history, memory and RAG; more advanced orchestration patterns only where justified.
+  - Minimum deliverable: personalized game recommendations as structured responses, validated response blocks and game cards in the conversational UI.
 
-### Phase V — Production Readiness and AI Frameworks
+### Phase VI — Reliability and Production
 
-| Stage | Name                                    | Status  |
-| ----- | --------------------------------------- | ------- |
-| 12    | Production Readiness                    | Planned |
-| 13    | AI Framework Integration and Evaluation | Later   |
+| Stage | Name                             | Status  |
+| ----- | -------------------------------- | ------- |
+| 14    | Agent Reliability and Evaluation | Planned |
+| 15    | Production Readiness             | Planned |
 
-- **12 — Production Readiness.** Authentication and authorization, security and governance, prompt injection safeguards, structured logging and redaction, observability and tracing, token and cost monitoring, production reliability, testing, Docker, CI/CD and deployment. Testing, security and reliability are addressed **incrementally in every stage**; Stage 12 completes and hardens them system-wide.
-- **13 — AI Framework Integration and Evaluation.** Compare the manual architecture with LangChain and LangGraph, incrementally refactor selected components with them, and evaluate the advantages and disadvantages of framework abstractions. Explore Spring AI as a Java/Kotlin alternative and compare enterprise agent platforms such as OpenAI Frontier and Salesforce Agentforce. These are evaluation topics, not committed production dependencies.
+- **14 — Agent Reliability and Evaluation.**
+  - Learning objectives: agent evaluation, output validation, factual grounding, final-answer consistency, failure recovery.
+  - Minimum deliverable: a repeatable evaluation set for agent behavior and a check of final answers against tool results.
+- **15 — Production Readiness.** Authentication and authorization, security and governance, prompt injection safeguards, structured logging and redaction, observability and tracing, token and cost monitoring, production reliability, testing, Docker, CI/CD and deployment. Testing, security and reliability are addressed **incrementally in every stage**; Stage 15 completes and hardens them system-wide.
 
 ### Who handles what
 
@@ -573,9 +655,10 @@ Stage numbers are stable. Each planned stage lists **learning objectives** (theo
 | Inference request failures: timeouts, retries, fallbacks  | 4E    | Bad content in a successful response |
 | Invalid or unexpected LLM-generated output                | 5     | Transport and provider failures      |
 | Agent execution failures, orchestration and termination   | 7     | Single-request reliability           |
-| System-wide production readiness                          | 12    | Building features for the first time |
+| Agent evaluation and final-answer consistency             | 14    | Single-request reliability           |
+| System-wide production readiness                          | 15    | Building features for the first time |
 | Conceptual framework comparison (no framework in the app) | 4F    | Adding framework dependencies        |
-| Practical framework integration and evaluation            | 13    | —                                    |
+| Practical framework integration and evaluation            | 8, 9  | —                                    |
 
 ## 11. API and frontend coordination
 
@@ -639,11 +722,11 @@ Every error uses the same shape. `details` appears only for validation errors. I
 | `413`       | Request body larger than 32kb                                                                                                                                                                                                                                                                             |
 | other `4xx` | Other request-parsing failures (e.g. unsupported encoding); message `Invalid request`                                                                                                                                                                                                                     |
 | `500`       | Unexpected server error (generic message only)                                                                                                                                                                                                                                                            |
-| `502`       | The LLM failed in a way retrying is unlikely to fix: upstream 4xx (e.g. invalid key), invalid or incomplete response, empty text. Message: `The assistant couldn't generate a response.`                                                                                                                  |
+| `502`       | The LLM failed in a way retrying is unlikely to fix: upstream 4xx (e.g. invalid key), invalid or incomplete response, empty text, or tool results that no longer fit the input budget. Message: `The assistant couldn't generate a response.` |
 | `503`       | The LLM is temporarily unavailable: network failure or upstream 429/500/502/503/504. Message: `The assistant is temporarily unavailable. Please try again.`                                                                                                                                               |
-| `504`       | No complete LLM response within 45 seconds. Message: `The assistant took too long to respond. Please try again.`                                                                                                                                                                                          |
+| `504`       | No complete LLM response within 45 seconds, or the whole agent run took longer than 50 seconds. Message: `The assistant took too long to respond. Please try again.` |
 
-`503` and `504` reflect a basic "retrying may help" classification, not a guarantee. The backend never retries automatically. Its 45-second LLM timeout is deliberately below the frontend's 60-second request timeout, so users receive the backend's message rather than a browser timeout.
+`503` and `504` reflect a basic "retrying may help" classification, not a guarantee. The backend never retries automatically. Its 45-second LLM timeout and 50-second agent-run deadline are deliberately below the frontend's 60-second request timeout, so users receive the backend's message rather than a browser timeout.
 
 CORS allows only the origin in `CORS_ORIGIN`, for `GET` and `POST`. Start with ordinary JSON; introduce SSE streaming only after the basic flow works.
 
@@ -668,6 +751,7 @@ The API runs at <http://localhost:8000>. The server refuses to start, and lists 
 | ---------------- | -------- | ------------------------------------------------------------------------------------- |
 | `PORT`           | No       | Port to listen on, 1–65535. Defaults to `8000`                                        |
 | `CORS_ORIGIN`    | Yes      | Allowed frontend origin, e.g. `http://localhost:5173`. No path or trailing slash      |
+| `LOG_LEVEL`      | No       | `info` (default) or `debug`. `debug` also prints tool arguments and results           |
 | `GEMINI_API_KEY` | Yes      | Google Gemini API key. Secret: keep it only in `.env`; it is never logged or returned |
 | `GEMINI_MODEL`   | Yes      | Gemini model ID, e.g. `gemini-3.5-flash-lite`. Letters, digits, `.`, `_` and `-` only |
 

@@ -11,6 +11,8 @@ import type {
     TokenUsage,
 } from '../../integrations/llm/llm.types'
 import { getToolCalls } from '../../integrations/llm/llm.types'
+import type { AgentLimits } from '../agent/agent.executor'
+import { DEFAULT_AGENT_LIMITS } from '../agent/agent.executor'
 import { calculatorTool } from '../tools/calculator.tool'
 import { createToolRegistry } from '../tools/tool.registry'
 import { createChatService, MESSAGE_TOO_LONG, SYSTEM_PROMPT } from './chat.service'
@@ -67,7 +69,7 @@ const TOOL_TOKENS = estimateToolDefinitionsTokens(createTools().definitions(), e
 
 // A fake LLM answering from a queue; each entry is a response, an error or a
 // promise the test settles later.
-const setup = (budget = 100_000) => {
+const setup = (budget = 100_000, agentLimits?: Partial<AgentLimits>) => {
     const requests: LlmRequest[] = []
     const queue: (LlmResponse | Error | Promise<LlmResponse>)[] = []
     const llm: LlmProvider = {
@@ -86,6 +88,7 @@ const setup = (budget = 100_000) => {
         logger: { info: (...args: unknown[]) => void logs.push(args) },
         contextConfig: exact(budget),
         tools: createTools(),
+        agentLimits: { ...DEFAULT_AGENT_LIMITS, ...agentLimits },
     })
     return { chat, conversations, requests, queue, logs }
 }
@@ -109,10 +112,10 @@ describe('createChatService with tools', () => {
             service.requests[0].tools?.map((tool) => tool.name),
             ['calculate', 'big'],
         )
-        assert.equal(usageLog(service.logs)?.toolRound, undefined)
+        assert.equal(usageLog(service.logs)?.agent, undefined)
     })
 
-    it('runs one tool round: executes the call, then asks for the final answer without tools', async () => {
+    it('runs one tool round: executes the call, then lets the model answer or call more tools', async () => {
         const service = setup()
         const first = toolCalls([calc('c1', 2, 3)], tokens(30, 5, 40))
         service.queue.push(first, text('2 + 3 = 5\n', tokens(50, 8, 60)))
@@ -122,7 +125,8 @@ describe('createChatService with tools', () => {
         assert.equal(response.message.content, '2 + 3 = 5')
         assert.equal(service.requests.length, 2)
         const final = service.requests[1]
-        assert.equal(final.toolChoice, 'none')
+        // Inferences are left, so the model may still call tools; it answered instead.
+        assert.equal(final.toolChoice, 'auto')
         assert.deepEqual(final.messages, [
             { role: 'user', content: 'What is 2 + 3?' },
             first.toolCallMessage,
@@ -158,14 +162,41 @@ describe('createChatService with tools', () => {
             reportedTurns: 1,
             unreportedTurns: 0,
         })
-        assert.deepEqual(usageLog(service.logs)?.toolRound, {
-            toolCalls: 1,
-            failedToolCalls: 0,
-            firstInference: {
-                usage: tokens(30, 5, 40),
-                estimatedInputTokens: SYSTEM_PROMPT.length + 'What is 2 + 3?'.length + TOOL_TOKENS,
+        const firstEstimate = SYSTEM_PROMPT.length + 'What is 2 + 3?'.length + TOOL_TOKENS
+        const agent = usageLog(service.logs)?.agent as Record<string, unknown>
+        assert.deepEqual(
+            { ...agent, perInference: undefined },
+            {
+                inferences: 2,
+                toolRounds: 1,
+                requestedToolCalls: 1,
+                executedToolCalls: 1,
+                failedToolCalls: 0,
+                stopReason: 'final_answer',
+                perInference: undefined,
             },
+        )
+        const [firstMetrics, finalMetrics] = agent.perInference as Record<string, unknown>[]
+        assert.deepEqual(firstMetrics, {
+            toolChoice: 'auto',
+            estimatedInputTokens: firstEstimate,
+            usage: tokens(30, 5, 40),
+            outcome: 'tool_calls',
+            requestedToolCalls: 1,
+            executedToolCalls: 1,
+            failedToolCalls: 0,
         })
+        const { estimatedInputTokens: finalEstimate, ...finalRest } = finalMetrics
+        assert.deepEqual(finalRest, {
+            toolChoice: 'auto',
+            usage: tokens(50, 8, 60),
+            outcome: 'final_answer',
+            requestedToolCalls: 0,
+            executedToolCalls: 0,
+            failedToolCalls: 0,
+        })
+        // The final inference's estimate also counts the tool call and result.
+        assert.ok((finalEstimate as number) > firstEstimate)
     })
 
     it('executes several calls from one response, in order, in a single round', async () => {
@@ -193,7 +224,7 @@ describe('createChatService with tools', () => {
         )
         assert.equal(service.requests.length, 2)
         assert.equal(
-            (usageLog(service.logs)?.toolRound as { failedToolCalls: number }).failedToolCalls,
+            (usageLog(service.logs)?.agent as { failedToolCalls: number }).failedToolCalls,
             1,
         )
     })
@@ -219,11 +250,11 @@ describe('createChatService with tools', () => {
         assert.ok('error' in output && output.error.code === 'invalid_arguments')
     })
 
-    it('rejects a tool call in the final inference, saving nothing', async () => {
-        const service = setup()
+    it('rejects a tool call in the last permitted inference, saving nothing', async () => {
+        const service = setup(100_000, { maxInferences: 2 })
         service.queue.push(
             toolCalls([calc('c1', 1, 1)], tokens(10, 1, 11)),
-            toolCalls([calc('c2', 2, 2)]),
+            toolCalls([calc('c2', 2, 2)], tokens(20, 2, 22)),
         )
 
         await assert.rejects(service.chat.sendMessage({ message: 'Loop?' }), (error) => {
@@ -231,12 +262,15 @@ describe('createChatService with tools', () => {
             assert.equal(error.reason, 'UNEXPECTED_TOOL_CALL')
             return true
         })
-        assert.equal(service.requests.length, 2)
+        assert.deepEqual(
+            service.requests.map((request) => request.toolChoice),
+            ['auto', 'none'],
+        )
         assert.equal(usageLog(service.logs), undefined)
-        // The first inference's usage is logged, because it won't be counted.
-        assert.deepEqual(service.logs, [
-            ['LLM usage of an unsaved turn', { model: 'fake-model', usage: tokens(10, 1, 11) }],
-        ])
+        // Both inferences' usage is logged, because it won't be counted.
+        const [message, details] = service.logs[0] as [string, Record<string, unknown>]
+        assert.equal(message, 'LLM usage of an unsaved turn')
+        assert.deepEqual(details.usage, tokens(30, 3, 33))
     })
 
     it('checks the budget again before the final inference, dropping older turns first', async () => {
@@ -266,7 +300,7 @@ describe('createChatService with tools', () => {
         assert.equal(service.conversations.get(id)?.messages.length, 4)
     })
 
-    it('fails with 400 when the tool results cannot fit, without a second inference', async () => {
+    it('fails with a context_limit error (not 400) when the tool results cannot fit', async () => {
         const message = 'Huge please'
         const service = setup(SYSTEM_PROMPT.length + TOOL_TOKENS + message.length + 500)
         service.queue.push(
@@ -276,12 +310,16 @@ describe('createChatService with tools', () => {
             ),
         )
 
-        await assert.rejects(service.chat.sendMessage({ message }), isHttpError(400))
+        // The user's message was fine: it is this run's tool result that doesn't fit.
+        await assert.rejects(service.chat.sendMessage({ message }), (error) => {
+            assert.ok(error instanceof LlmError)
+            assert.equal(error.kind, 'context_limit')
+            return true
+        })
         assert.equal(service.requests.length, 1)
-        assert.deepEqual(service.logs[0], [
-            'LLM usage of an unsaved turn',
-            { model: 'fake-model', usage: tokens(9, 1, 10) },
-        ])
+        const [logMessage, details] = service.logs[0] as [string, Record<string, unknown>]
+        assert.equal(logMessage, 'LLM usage of an unsaved turn')
+        assert.deepEqual(details.usage, tokens(9, 1, 10))
     })
 
     it('rejects a message that cannot fit with the tool definitions, without calling the LLM', async () => {

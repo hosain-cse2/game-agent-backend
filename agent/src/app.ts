@@ -2,8 +2,8 @@ import cors from 'cors'
 import type { Express } from 'express'
 import express from 'express'
 import { errorHandler, notFoundHandler } from './core/errors/error-handler'
+import type { Logger } from './core/logging/logger'
 import { createChatRouter } from './features/chat/chat.routes'
-import type { Logger } from './features/chat/chat.service'
 import { createChatService } from './features/chat/chat.service'
 import type { ContextConfig } from './features/chat/context.config'
 import type { ConversationStore } from './features/chat/conversation.store'
@@ -14,7 +14,7 @@ type AppConfig = {
     corsOrigin: string
     llmProvider: LlmProvider
     conversationStore: ConversationStore
-    // Defaults to console; tests pass a silent one.
+    // Defaults to console at info level; tests pass a silent one.
     logger?: Logger
     // Defaults to DEFAULT_CONTEXT_CONFIG; invalid settings stop the app from being built.
     contextConfig?: ContextConfig

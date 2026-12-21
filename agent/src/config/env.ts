@@ -15,6 +15,9 @@ const envSchema = z.object({
     PORT: z.coerce.number().int().min(1).max(65535).default(8000),
     CORS_ORIGIN: originSchema,
 
+    // "debug" also logs tool arguments and results, which can contain user data.
+    LOG_LEVEL: z.enum(['info', 'debug']).default('info'),
+
     // Secret. Error messages below never include the value itself.
     GEMINI_API_KEY: z.string('Required').trim().min(1, 'Required'),
 

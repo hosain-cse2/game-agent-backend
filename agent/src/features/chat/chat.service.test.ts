@@ -10,7 +10,7 @@ import type {
     LlmResponse,
     TokenUsage,
 } from '../../integrations/llm/llm.types'
-import type { Logger } from './chat.service'
+import type { Logger } from '../../core/logging/logger'
 import {
     createChatService,
     MAX_OUTPUT_TOKENS,
@@ -96,14 +96,16 @@ describe('createChatService', () => {
 
             const response = await chat.sendMessage({ message: 'Recommend an RPG' })
 
-            assert.deepEqual(requests, [
-                {
-                    systemPrompt: SYSTEM_PROMPT,
-                    messages: [user('Recommend an RPG')],
-                    temperature: TEMPERATURE,
-                    maxOutputTokens: MAX_OUTPUT_TOKENS,
-                },
-            ])
+            // Exactly as before Stage 7, plus the run's deadline signal; no tools.
+            assert.equal(requests.length, 1)
+            const { signal, ...request } = requests[0]
+            assert.ok(signal instanceof AbortSignal)
+            assert.deepEqual(request, {
+                systemPrompt: SYSTEM_PROMPT,
+                messages: [user('Recommend an RPG')],
+                temperature: TEMPERATURE,
+                maxOutputTokens: MAX_OUTPUT_TOKENS,
+            })
             assert.match(response.conversationId, UUID_PATTERN)
             assert.deepEqual(conversations.get(response.conversationId)?.messages, [
                 user('Recommend an RPG'),

@@ -1,16 +1,14 @@
 import { randomUUID } from 'node:crypto'
 import { HttpError } from '../../core/errors/http-error'
-import { LlmError } from '../../integrations/llm/llm.errors'
-import type {
-    LlmInferenceMessage,
-    LlmMessage,
-    LlmProvider,
-    LlmResponse,
-    LlmToolChoice,
-    TokenUsage,
-} from '../../integrations/llm/llm.types'
-import { getToolCalls } from '../../integrations/llm/llm.types'
-import { executeToolCalls } from '../tools/tool.executor'
+import type { Logger } from '../../core/logging/logger'
+import { createLogger } from '../../core/logging/logger'
+import type { LlmMessage, LlmProvider } from '../../integrations/llm/llm.types'
+import type { AgentLimits, AgentResult } from '../agent/agent.executor'
+import {
+    createAgentExecutor,
+    DEFAULT_AGENT_LIMITS,
+    parseAgentLimits,
+} from '../agent/agent.executor'
 import type { ToolRegistry } from '../tools/tool.registry'
 import { createToolRegistry } from '../tools/tool.registry'
 import type { ChatRequest, ChatResponse } from './chat.types'
@@ -20,14 +18,15 @@ import {
     DEFAULT_CONTEXT_CONFIG,
     parseContextConfig,
 } from './context.config'
-import type { SelectedContext } from './context.selector'
-import { selectContext } from './context.selector'
 import type { Conversation, ConversationStore } from './conversation.store'
-import { addTurnUsage, combineUsage, EMPTY_CONVERSATION_USAGE } from './conversation.usage'
+import { addTurnUsage, EMPTY_CONVERSATION_USAGE } from './conversation.usage'
 import { estimateTextTokens, estimateToolDefinitionsTokens } from './token.estimator'
 
-// The tool sentence matters because the final answer comes from a second inference
-// that only sees the tool call (with its context argument) and the result.
+// Kept here for existing imports; the agent executor raises it.
+export { MESSAGE_TOO_LONG } from '../agent/agent.executor'
+
+// The tool sentence matters because each inference after a tool call only sees the
+// tool calls (with their context argument) and the results, not earlier reasoning.
 export const SYSTEM_PROMPT =
     'You are GameAgent, a video game assistant. Keep your answers under 60 words and in plain conversational language. ' +
     'Recommend games only when the user asks about games; answer other questions without promoting games. ' +
@@ -42,9 +41,6 @@ export type ChatService = {
     sendMessage: (request: ChatRequest) => Promise<ChatResponse>
 }
 
-// The subset of console the service needs, so tests can pass a fake.
-export type Logger = Pick<Console, 'info'>
-
 type ChatServiceDeps = {
     llm: LlmProvider
     conversations: ConversationStore
@@ -53,29 +49,9 @@ type ChatServiceDeps = {
     contextConfig?: ContextConfig
     // Tools the model may call. Defaults to none: plain text chat.
     tools?: ToolRegistry
+    // Defaults to DEFAULT_AGENT_LIMITS; tests pass smaller ones.
+    agentLimits?: AgentLimits
 }
-
-// The result of answering one user message: one inference, or two with a tool round.
-type Answer = {
-    // The inference that produced the final text.
-    final: LlmResponse
-    // Its selected context.
-    selected: SelectedContext
-    // Of every inference in this answer; undefined if any of them didn't report it.
-    usage: TokenUsage | undefined
-    // Present when tools were called.
-    toolRound?: {
-        readonly toolCalls: number
-        readonly failedToolCalls: number
-        readonly firstInference: {
-            readonly usage: TokenUsage | 'unreported'
-            readonly estimatedInputTokens: number
-        }
-    }
-}
-
-export const MESSAGE_TOO_LONG =
-    'Your message is too long for the assistant to process. Please shorten it and try again.'
 
 // The backend owns conversation history: clients send only the conversation ID
 // and their latest message. The full history is always stored, but only the
@@ -83,9 +59,10 @@ export const MESSAGE_TOO_LONG =
 export const createChatService = ({
     llm,
     conversations,
-    logger = console,
+    logger = createLogger('info'),
     contextConfig = DEFAULT_CONTEXT_CONFIG,
     tools = createToolRegistry(),
+    agentLimits = DEFAULT_AGENT_LIMITS,
 }: ChatServiceDeps): ChatService => {
     // Fail when the app is built, not on the first request: an invalid setting,
     // or a system prompt that can never fit, is a server configuration error.
@@ -106,110 +83,24 @@ export const createChatService = ({
     // Conversations currently waiting for a reply. Guards this process only.
     const inFlight = new Set<string>()
 
-    // The inference context: never used to build the stored history, which
-    // always comes from the complete conversation instead.
-    const selectInferenceContext = (
-        history: readonly LlmMessage[],
-        userMessage: LlmMessage,
-        continuation: readonly LlmInferenceMessage[] = [],
-    ): SelectedContext => {
-        const selection = selectContext({
-            history,
-            systemPrompt: SYSTEM_PROMPT,
-            userMessage,
-            tools: toolDefinitions,
-            continuation,
-            config: validatedContextConfig,
-        })
-        if (!selection.fits) {
-            // The system prompt and tools were checked above, so the user's message
-            // (with the tool results it led to) is what doesn't fit: a client error.
-            throw new HttpError(400, MESSAGE_TOO_LONG)
-        }
-        return selection
-    }
-
-    // Sends only the selected context, never the stored history directly.
-    // Without registered tools, the request is exactly as before Stage 6.
-    const generateAnswer = (
-        messages: readonly LlmInferenceMessage[],
-        toolChoice: LlmToolChoice,
-    ): Promise<LlmResponse> =>
-        llm.generate({
-            systemPrompt: SYSTEM_PROMPT,
-            messages,
-            temperature: TEMPERATURE,
-            maxOutputTokens: MAX_OUTPUT_TOKENS,
-            ...(toolDefinitions.length > 0 && { tools: toolDefinitions, toolChoice }),
-        })
-
-    // The first inference's tokens were consumed, but the turn won't be saved, so
-    // they are never added to the conversation's totals: they are logged here instead.
-    const logUnsavedUsage = (response: LlmResponse): void => {
-        try {
-            logger.info('LLM usage of an unsaved turn', {
-                model: response.model,
-                usage: response.usage ?? 'unreported',
-            })
-        } catch {
-            // Ignored on purpose: the original error must reach the caller.
-        }
-    }
-
-    // At most one tool round, so at most two inferences per user message. The
-    // tool calls and results only live in this function: they are sent to the
-    // model, never stored.
-    const answer = async (
-        history: readonly LlmMessage[],
-        userMessage: LlmMessage,
-    ): Promise<Answer> => {
-        const selected = selectInferenceContext(history, userMessage)
-        const first = await generateAnswer(selected.messages, 'auto')
-        const toolCallMessage = first.toolCallMessage
-        if (toolCallMessage === undefined) {
-            return { final: first, selected, usage: first.usage }
-        }
-
-        try {
-            const results = await executeToolCalls(tools, getToolCalls(toolCallMessage))
-            // The model's tool calls and their results always travel together.
-            const continuation = [toolCallMessage, { role: 'tool' as const, results }]
-            // Checked again: the continuation can push older turns out of the budget.
-            const finalSelected = selectInferenceContext(history, userMessage, continuation)
-            const final = await generateAnswer(finalSelected.messages, 'none')
-            if (final.toolCallMessage !== undefined) {
-                // Tools were disabled, and a second round would exceed the limit.
-                throw new LlmError({
-                    kind: 'incomplete',
-                    retryable: false,
-                    reason: 'UNEXPECTED_TOOL_CALL',
-                    inference: { model: final.model, usage: final.usage },
-                })
-            }
-            return {
-                final,
-                selected: finalSelected,
-                usage: combineUsage([first.usage, final.usage]),
-                toolRound: {
-                    toolCalls: results.length,
-                    failedToolCalls: results.filter((result) => 'error' in result.output).length,
-                    firstInference: {
-                        usage: first.usage ?? 'unreported',
-                        estimatedInputTokens: selected.estimatedInputTokens,
-                    },
-                },
-            }
-        } catch (error) {
-            logUnsavedUsage(first)
-            throw error
-        }
-    }
+    // Runs the model (and any tools) for one user message. It never sees storage:
+    // it gets the stored history and returns the final answer and its usage.
+    const agent = createAgentExecutor({
+        llm,
+        tools,
+        systemPrompt: SYSTEM_PROMPT,
+        temperature: TEMPERATURE,
+        maxOutputTokens: MAX_OUTPUT_TOKENS,
+        contextConfig: validatedContextConfig,
+        limits: parseAgentLimits(agentLimits),
+        logger,
+    })
 
     // Token counts and IDs only: never message content or keys. Called after the
     // turn is saved, and a logging failure must not turn a saved turn into an error.
     const logUsage = (
         conversation: Conversation,
-        { final, selected, usage, toolRound }: Answer,
+        { final, selected, usage, metrics }: AgentResult,
     ): void => {
         // Of the final inference only: the estimate below describes that request.
         const actualInputTokens = final.usage?.inputTokens
@@ -235,7 +126,8 @@ export const createChatService = ({
                             ? 'unreported'
                             : actualInputTokens > validatedContextConfig.inputTokenBudget,
                 },
-                ...(toolRound && { toolRound }),
+                // Only when tools were requested, so text-only logs stay as before.
+                ...(metrics.toolRounds > 0 && { agent: metrics }),
             })
         } catch {
             // Ignored on purpose: the reply is already saved and must still be returned.
@@ -257,7 +149,7 @@ export const createChatService = ({
     // so it needs no in-flight guard.
     const startConversation = async (message: string): Promise<ChatResponse> => {
         const userMessage: LlmMessage = { role: 'user', content: message }
-        const result = await answer([], userMessage)
+        const result = await agent.run([], userMessage)
         // Models often end with a newline; the chat UI doesn't need it.
         const content = result.final.text.trim()
         const conversation = conversations.create(
@@ -290,7 +182,7 @@ export const createChatService = ({
         try {
             const userMessage: LlmMessage = { role: 'user', content: message }
             // Inside the try, so a rejected (too long) message also releases the guard.
-            const result = await answer(conversation.messages, userMessage)
+            const result = await agent.run(conversation.messages, userMessage)
             const content = result.final.text.trim()
             // Save the whole turn and its usage together, only after success: a
             // failure changes nothing, and each turn's usage is added exactly once.

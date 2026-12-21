@@ -625,5 +625,45 @@ describe('createGeminiProvider', () => {
             mockFetch(t, failingBodyResponse(new TypeError('terminated')))
             await assertRejectsWith({ kind: 'network', retryable: true })
         })
+
+        it('passes fetch a signal that also follows the caller signal', async (t) => {
+            const fetchMock = mockFetch(t, jsonResponse(successBody))
+            const caller = new AbortController()
+            const provider = createGeminiProvider({ apiKey: API_KEY, model: MODEL })
+
+            await provider.generate({ ...REQUEST, signal: caller.signal })
+
+            const sent = getSentRequest(fetchMock).init.signal
+            assert.ok(sent instanceof AbortSignal)
+            assert.notEqual(sent, caller.signal) // combined with the 45 s timeout
+            assert.equal(sent.aborted, false)
+            caller.abort()
+            assert.equal(sent.aborted, true)
+        })
+
+        it('reports a caller deadline that has passed as a retryable timeout', async (t) => {
+            // Like real fetch: reject with the signal's reason when it is aborted.
+            const fetchMock = t.mock.method(
+                globalThis,
+                'fetch',
+                (_input: unknown, init?: RequestInit) =>
+                    // A throw inside the executor rejects the promise with the reason.
+                    new Promise<Response>((resolve) => {
+                        init?.signal?.throwIfAborted()
+                        resolve(jsonResponse(successBody))
+                    }),
+            )
+            const deadline = AbortSignal.timeout(0)
+            await new Promise((resolve) => setTimeout(resolve, 5))
+            const provider = createGeminiProvider({ apiKey: API_KEY, model: MODEL })
+
+            await assert.rejects(provider.generate({ ...REQUEST, signal: deadline }), (error) => {
+                assert.ok(error instanceof LlmError)
+                assert.equal(error.kind, 'timeout')
+                assert.equal(error.retryable, true)
+                return true
+            })
+            assert.equal(fetchMock.mock.callCount(), 1)
+        })
     })
 })

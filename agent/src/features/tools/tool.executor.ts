@@ -35,13 +35,19 @@ export const executeToolCall = async (
 }
 
 // One after another, in the order the model asked for them. Results keep that order.
+// onResult runs after each call, e.g. for logging. The duration is passed separately
+// because results are sent to the model.
 export const executeToolCalls = async (
     registry: ToolRegistry,
     calls: readonly LlmToolCall[],
+    onResult?: (result: LlmToolResult, durationMs: number) => void,
 ): Promise<LlmToolResult[]> => {
     const results: LlmToolResult[] = []
     for (const call of calls) {
-        results.push(await executeToolCall(registry, call))
+        const startedAt = performance.now()
+        const result = await executeToolCall(registry, call)
+        onResult?.(result, Math.round(performance.now() - startedAt))
+        results.push(result)
     }
     return results
 }

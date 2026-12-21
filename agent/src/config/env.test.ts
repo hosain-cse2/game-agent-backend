@@ -14,6 +14,7 @@ describe('parseEnv', () => {
         assert.deepEqual(parseEnv({ ...VALID, PORT: '8080' }), {
             PORT: 8080,
             CORS_ORIGIN: ORIGIN,
+            LOG_LEVEL: 'info',
             GEMINI_API_KEY: API_KEY,
             GEMINI_MODEL: MODEL,
         })
@@ -21,6 +22,11 @@ describe('parseEnv', () => {
 
     it('defaults PORT to 8000', () => {
         assert.equal(parseEnv(VALID).PORT, 8000)
+    })
+
+    it('accepts LOG_LEVEL=debug and rejects unknown levels', () => {
+        assert.equal(parseEnv({ ...VALID, LOG_LEVEL: 'debug' }).LOG_LEVEL, 'debug')
+        assert.throws(() => parseEnv({ ...VALID, LOG_LEVEL: 'verbose' }), /LOG_LEVEL/)
     })
 
     it('accepts an https origin', () => {

@@ -1,6 +1,7 @@
 import { createApp } from './app'
 import type { Env } from './config/env'
 import { parseEnv } from './config/env'
+import { createLogger } from './core/logging/logger'
 import { createConversationStore } from './features/chat/conversation.store'
 import { calculatorTool } from './features/tools/calculator.tool'
 import { createToolRegistry } from './features/tools/tool.registry'
@@ -25,7 +26,13 @@ const conversationStore = createConversationStore()
 // Every tool the model may call. Registered once, before the app is built.
 const toolRegistry = createToolRegistry()
 toolRegistry.register(calculatorTool)
-const app = createApp({ corsOrigin: env.CORS_ORIGIN, llmProvider, conversationStore, toolRegistry })
+const app = createApp({
+    corsOrigin: env.CORS_ORIGIN,
+    llmProvider,
+    conversationStore,
+    logger: createLogger(env.LOG_LEVEL),
+    toolRegistry,
+})
 
 app.listen(env.PORT, () => {
     console.log(`Server listening on port ${env.PORT}`)
