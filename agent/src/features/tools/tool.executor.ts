@@ -2,12 +2,17 @@ import type { LlmToolCall, LlmToolOutput, LlmToolResult } from '../../integratio
 import type { ToolRegistry } from './tool.registry'
 import { ToolError } from './tool.registry'
 
+const NEVER_ABORTED = new AbortController().signal
+
 // Never throws: every failure becomes an error result the model can read. The
 // messages are written here, so no stack trace, internal error text or
 // credential can reach the model.
+// The deadline signal fires when the agent run's time is up: a call that would
+// start after it is not run, and running tools may use it to stop early.
 export const executeToolCall = async (
     registry: ToolRegistry,
     call: LlmToolCall,
+    deadline: AbortSignal = NEVER_ABORTED,
 ): Promise<LlmToolResult> => {
     const answer = (output: LlmToolOutput): LlmToolResult => ({
         toolCallId: call.id,
@@ -22,12 +27,18 @@ export const executeToolCall = async (
         })
     }
 
+    if (deadline.aborted) {
+        return answer({
+            error: { code: 'execution_failed', message: 'Not run: the request ran out of time.' },
+        })
+    }
+
     try {
         const validation = await tool.validate(call.arguments)
         if (!validation.success) {
             return answer({ error: { code: 'invalid_arguments', message: validation.message } })
         }
-        return answer({ result: await validation.execute() })
+        return answer({ result: await validation.execute(deadline) })
     } catch (error) {
         const message = error instanceof ToolError ? error.message : 'The tool failed unexpectedly.'
         return answer({ error: { code: 'execution_failed', message } })
@@ -41,11 +52,12 @@ export const executeToolCalls = async (
     registry: ToolRegistry,
     calls: readonly LlmToolCall[],
     onResult?: (result: LlmToolResult, durationMs: number) => void,
+    deadline: AbortSignal = NEVER_ABORTED,
 ): Promise<LlmToolResult[]> => {
     const results: LlmToolResult[] = []
     for (const call of calls) {
         const startedAt = performance.now()
-        const result = await executeToolCall(registry, call)
+        const result = await executeToolCall(registry, call, deadline)
         onResult?.(result, Math.round(performance.now() - startedAt))
         results.push(result)
     }

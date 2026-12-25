@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { JsonValue, LlmToolDefinition } from '../../integrations/llm/llm.types'
+import type { JsonSchema, JsonValue, LlmToolDefinition } from '../../integrations/llm/llm.types'
 
 // A backend-owned tool. The Zod schema is the single source of truth: it
 // validates the model's arguments, types `execute` and generates the JSON Schema.
@@ -13,6 +13,23 @@ export type Tool<Schema extends z.ZodType = z.ZodType> = {
     readonly execute: (input: z.output<Schema>) => JsonValue | Promise<JsonValue>
 }
 
+// A tool that validates its own arguments, e.g. one run by another process. It
+// has a plain JSON Schema instead of a Zod schema, and the registry passes it
+// through unchanged apart from adding `context`.
+export type ExternalTool = {
+    readonly name: string
+    readonly description: string
+    // JSON Schema of an object: the tool's own arguments, without `context`.
+    readonly parameters: JsonSchema
+    // Receives the arguments without `context`, not validated by the registry.
+    // The signal fires at the agent run's deadline. Throw ToolError for an
+    // expected failure the model may see.
+    readonly execute: (
+        input: Readonly<Record<string, unknown>>,
+        signal: AbortSignal,
+    ) => Promise<JsonValue>
+}
+
 // An expected failure whose message is written for the model, e.g. division by zero.
 export class ToolError extends Error {
     constructor(message: string) {
@@ -22,7 +39,11 @@ export class ToolError extends Error {
 }
 
 export type ArgumentValidation =
-    | { readonly success: true; readonly execute: () => JsonValue | Promise<JsonValue> }
+    | {
+          readonly success: true
+          // The signal fires at the agent run's deadline; tools may ignore it.
+          readonly execute: (signal: AbortSignal) => JsonValue | Promise<JsonValue>
+      }
     | { readonly success: false; readonly message: string }
 
 // A registered tool with its schema type erased, so tools with different schemas
@@ -34,6 +55,7 @@ export type RegisteredTool = {
 
 export type ToolRegistry = {
     register: <Schema extends z.ZodType>(tool: Tool<Schema>) => void
+    registerExternal: (tool: ExternalTool) => void
     get: (name: string) => RegisteredTool | undefined
     // What the model is told about every registered tool, in registration order.
     definitions: () => LlmToolDefinition[]
@@ -64,8 +86,37 @@ const contextSchema = z.object({
 const isRecord = (value: unknown): value is Record<string, unknown> =>
     typeof value === 'object' && value !== null && !Array.isArray(value)
 
-const toParameters = (tool: Tool): LlmToolDefinition['parameters'] => {
-    let schema: Record<string, unknown>
+const NOT_AN_OBJECT = { success: false, message: 'The arguments must be a JSON object.' } as const
+
+// Adds the required context to a tool's JSON Schema. Used for Zod and external
+// tools alike, so both reach the model in the same form. Never changes `schema`.
+const withContext = (toolName: string, schema: JsonSchema): JsonSchema => {
+    if (schema.type !== 'object') {
+        throw new Error(`The input schema of tool "${toolName}" must be an object`)
+    }
+    const properties = schema.properties ?? {}
+    if (!isRecord(properties)) {
+        throw new Error(`The input schema of tool "${toolName}" has invalid "properties"`)
+    }
+    const required = schema.required ?? []
+    if (!Array.isArray(required) || !required.every((key) => typeof key === 'string')) {
+        throw new Error(`The input schema of tool "${toolName}" has invalid "required"`)
+    }
+    if ('context' in properties) {
+        throw new Error(`Tool "${toolName}" cannot have its own "context" argument`)
+    }
+    // $schema is metadata, not a constraint, and providers don't need it.
+    const { $schema: _metadata, ...parameters } = schema
+    // Context first, so it reads as the first argument to write.
+    return {
+        ...parameters,
+        properties: { context: CONTEXT_PARAMETER, ...properties },
+        required: ['context', ...required],
+    }
+}
+
+const toParameters = (tool: Tool): JsonSchema => {
+    let schema: JsonSchema
     try {
         // 'input': the model writes the arguments before defaults and transforms apply.
         schema = z.toJSONSchema(tool.inputSchema, { io: 'input' })
@@ -77,24 +128,7 @@ const toParameters = (tool: Tool): LlmToolDefinition['parameters'] => {
             },
         )
     }
-    if (schema.type !== 'object') {
-        throw new Error(`The input schema of tool "${tool.name}" must be an object`)
-    }
-    const properties = isRecord(schema.properties) ? schema.properties : {}
-    if ('context' in properties) {
-        throw new Error(`Tool "${tool.name}" cannot have its own "context" argument`)
-    }
-    const required = Array.isArray(schema.required)
-        ? schema.required.filter((key): key is string => typeof key === 'string')
-        : []
-    // $schema is metadata, not a constraint, and providers don't need it.
-    const { $schema: _metadata, ...parameters } = schema
-    // Context first, so it reads as the first argument to write.
-    return {
-        ...parameters,
-        properties: { context: CONTEXT_PARAMETER, ...properties },
-        required: ['context', ...required],
-    }
+    return withContext(tool.name, schema)
 }
 
 // Register tools once, when the app is built. Every mistake here is a bug in our
@@ -102,40 +136,54 @@ const toParameters = (tool: Tool): LlmToolDefinition['parameters'] => {
 export const createToolRegistry = (): ToolRegistry => {
     const tools = new Map<string, RegisteredTool>()
 
+    const add = (
+        name: string,
+        description: string,
+        parameters: JsonSchema,
+        validate: RegisteredTool['validate'],
+    ): void => {
+        if (!TOOL_NAME_PATTERN.test(name)) {
+            throw new Error(`Invalid tool name "${name}": use 1-64 letters, digits, "_" or "-"`)
+        }
+        if (tools.has(name)) {
+            throw new Error(`A tool named "${name}" is already registered`)
+        }
+        tools.set(name, {
+            definition: Object.freeze({ name, description, parameters }),
+            validate,
+        })
+    }
+
     return {
         register: (tool) => {
-            if (!TOOL_NAME_PATTERN.test(tool.name)) {
-                throw new Error(
-                    `Invalid tool name "${tool.name}": use 1-64 letters, digits, "_" or "-"`,
+            add(tool.name, tool.description, toParameters(tool), async (args) => {
+                if (!isRecord(args)) return NOT_AN_OBJECT
+                // The context is checked here and never reaches the tool.
+                const { context, ...input } = args
+                const contextResult = contextSchema.safeParse({ context })
+                const inputResult = await tool.inputSchema.safeParseAsync(input)
+                if (contextResult.success && inputResult.success) {
+                    return { success: true, execute: () => tool.execute(inputResult.data) }
+                }
+                const message = [contextResult, inputResult]
+                    .flatMap((result) => (result.success ? [] : [z.prettifyError(result.error)]))
+                    .join('\n')
+                return { success: false, message }
+            })
+        },
+        registerExternal: (tool) => {
+            // A deep copy: the definition can't change, or be changed through, the caller's schema.
+            const parameters = withContext(tool.name, structuredClone(tool.parameters))
+            add(tool.name, tool.description, parameters, (args) => {
+                if (!isRecord(args)) return Promise.resolve(NOT_AN_OBJECT)
+                // Only GameAgent's own contract is checked here; the tool validates the rest.
+                const { context, ...input } = args
+                const contextResult = contextSchema.safeParse({ context })
+                return Promise.resolve(
+                    contextResult.success
+                        ? { success: true, execute: (signal) => tool.execute(input, signal) }
+                        : { success: false, message: z.prettifyError(contextResult.error) },
                 )
-            }
-            if (tools.has(tool.name)) {
-                throw new Error(`A tool named "${tool.name}" is already registered`)
-            }
-            tools.set(tool.name, {
-                definition: Object.freeze({
-                    name: tool.name,
-                    description: tool.description,
-                    parameters: toParameters(tool),
-                }),
-                validate: async (args) => {
-                    if (!isRecord(args)) {
-                        return { success: false, message: 'The arguments must be a JSON object.' }
-                    }
-                    // The context is checked here and never reaches the tool.
-                    const { context, ...input } = args
-                    const contextResult = contextSchema.safeParse({ context })
-                    const inputResult = await tool.inputSchema.safeParseAsync(input)
-                    if (contextResult.success && inputResult.success) {
-                        return { success: true, execute: () => tool.execute(inputResult.data) }
-                    }
-                    const message = [contextResult, inputResult]
-                        .flatMap((result) =>
-                            result.success ? [] : [z.prettifyError(result.error)],
-                        )
-                        .join('\n')
-                    return { success: false, message }
-                },
             })
         },
         get: (name) => tools.get(name),

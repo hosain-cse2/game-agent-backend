@@ -127,3 +127,46 @@ describe('executeToolCalls', () => {
         assert.equal('error' in results[1].output, true)
     })
 })
+
+describe('the deadline signal', () => {
+    it('is passed to the tool', async () => {
+        const tracked = createToolRegistry()
+        let received: AbortSignal | undefined
+        tracked.registerExternal({
+            name: 'remote',
+            description: 'A remote tool.',
+            parameters: { type: 'object' },
+            execute: (_input, signal) => {
+                received = signal
+                return Promise.resolve('ok')
+            },
+        })
+        const signal = new AbortController().signal
+
+        const [result] = await executeToolCalls(tracked, [call('remote', {})], undefined, signal)
+
+        assert.deepEqual(result.output, { result: 'ok' })
+        assert.equal(received, signal)
+    })
+
+    it('stops a call from starting once the deadline has passed', async () => {
+        let ran = false
+        const tracked = createToolRegistry()
+        tracked.register({
+            name: 'never',
+            description: 'Must not run.',
+            inputSchema: z.object({}),
+            execute: () => {
+                ran = true
+                return 'ran'
+            },
+        })
+
+        const result = await executeToolCall(tracked, call('never', {}), AbortSignal.abort())
+
+        assert.equal(ran, false)
+        assert.deepEqual(result.output, {
+            error: { code: 'execution_failed', message: 'Not run: the request ran out of time.' },
+        })
+    })
+})

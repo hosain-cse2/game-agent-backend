@@ -1,6 +1,6 @@
 # game-mcp-server
 
-An MCP server that exposes gaming-related tools to MCP clients over stdio. It is an independent Node.js project: it has its own dependencies, configuration, tests and documentation, and the GameAgent backend does not use it yet.
+An MCP server that exposes gaming-related tools to MCP clients over stdio. It is an independent Node.js project: it has its own dependencies, configuration, tests and documentation, and the GameAgent backend starts it as a child process when `GAME_MCP_SERVER_PATH` is set (see the backend README, _MCP integration_).
 
 It currently has one tool, `searchGames`, which searches a small **static sample catalogue**.
 
@@ -171,4 +171,3 @@ The CLI prints the JSON result. For the invalid call it also prints a `tool_is_e
 
 - Sample data only (see above); prices are not real.
 - One tool and stdio only: no HTTP transport, resources, prompts or authentication.
-- Not yet connected to the GameAgent backend.
