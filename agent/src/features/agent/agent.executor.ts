@@ -288,6 +288,7 @@ export const createAgentExecutor = ({
                             const status = 'error' in output ? 'failed' : 'success'
                             logResult(toolCallId, name, status, { ...output, durationMs })
                         },
+                        deadline,
                     )
                     executedToolCalls += calls.length
                     perInference[metricsIndex] = {

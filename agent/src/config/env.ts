@@ -18,6 +18,13 @@ const envSchema = z.object({
     // "debug" also logs tool arguments and results, which can contain user data.
     LOG_LEVEL: z.enum(['info', 'debug']).default('info'),
 
+    // Entry file of the game MCP server (its dist/index.js). Unset: MCP is disabled.
+    GAME_MCP_SERVER_PATH: z
+        .string()
+        .trim()
+        .min(1, 'Must not be empty; unset it to disable MCP')
+        .optional(),
+
     // Secret. Error messages below never include the value itself.
     GEMINI_API_KEY: z.string('Required').trim().min(1, 'Required'),
 

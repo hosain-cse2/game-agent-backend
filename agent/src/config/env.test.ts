@@ -24,6 +24,19 @@ describe('parseEnv', () => {
         assert.equal(parseEnv(VALID).PORT, 8000)
     })
 
+    it('leaves MCP disabled unless GAME_MCP_SERVER_PATH is set', () => {
+        assert.equal(parseEnv(VALID).GAME_MCP_SERVER_PATH, undefined)
+        assert.equal(
+            parseEnv({ ...VALID, GAME_MCP_SERVER_PATH: ' ../server/dist/index.js ' })
+                .GAME_MCP_SERVER_PATH,
+            '../server/dist/index.js',
+        )
+        assert.throws(
+            () => parseEnv({ ...VALID, GAME_MCP_SERVER_PATH: '  ' }),
+            /GAME_MCP_SERVER_PATH/,
+        )
+    })
+
     it('accepts LOG_LEVEL=debug and rejects unknown levels', () => {
         assert.equal(parseEnv({ ...VALID, LOG_LEVEL: 'debug' }).LOG_LEVEL, 'debug')
         assert.throws(() => parseEnv({ ...VALID, LOG_LEVEL: 'verbose' }), /LOG_LEVEL/)
