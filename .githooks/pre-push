@@ -1,7 +1,11 @@
 #!/bin/sh
-# Block the push if lint or formatting fails.
+# Block the push if lint or formatting fails in any project.
 set -e
 
-cd "$(git rev-parse --show-toplevel)/agent"
-npm run lint
-npm run format:check
+root="$(git rev-parse --show-toplevel)"
+for project in agent mcp-server/game-mcp-server; do
+    echo "Checking $project"
+    cd "$root/$project"
+    npm run lint
+    npm run format:check
+done

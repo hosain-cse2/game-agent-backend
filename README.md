@@ -2,7 +2,7 @@
 
 > A learning-first agentic AI backend for intelligent game discovery and personalized gaming assistance.
 
-**Status:** Stage 7 (Agent Loop) completed; Stages 4D and 5 in progress — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP server | **Language:** TypeScript
+**Status:** Stage 7 (Agent Loop) completed; Stage 8 (MCP) in progress: standalone server built, integration pending; Stages 4D and 5 in progress — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP server | **Language:** TypeScript
 
 ## 1. Project vision
 
@@ -27,10 +27,11 @@ The initial target is a small end-to-end prototype within one week of focused le
 | 5     | Structured Outputs            | **In progress** (reusable support; no feature uses it yet) |
 | 6     | Native Tool Calling           | Completed                                                 |
 | 7     | Agent Loop                    | Completed                                                 |
+| 8     | Model Context Protocol (MCP)  | **In progress** (standalone server; integration pending)  |
 
 **Implemented today:** a React chat UI (separate repository) talks to `POST /api/chat`, which answers multi-turn conversations with Gemini through a provider-independent `LlmProvider`. Conversation history and cumulative token usage are server-owned and kept **in memory**; each request sends only the newest complete turns that fit an estimated input token budget. The model can call one generic backend tool (`calculate`) inside a bounded agent loop: up to 5 inferences, 10 executed tool calls and 50 seconds per message. Requests and LLM responses are validated at runtime, and failures map to safe, classified error responses.
 
-**Not implemented yet:** summarization, retries, features that use structured outputs, external tools (only a calculator exists), AI frameworks, MCP, persistence, memory, RAG, authentication and deployment. The remaining stages are listed in the [roadmap](#10-learning-and-implementation-roadmap).
+**Not implemented yet:** summarization, retries, features that use structured outputs, external tools (only a calculator exists), MCP integration in GameAgent, AI frameworks, persistence, memory, RAG, authentication and deployment. A standalone MCP server with one sample tool exists but GameAgent doesn't use it yet (see [MCP server](#mcp-server)). The remaining stages are listed in the [roadmap](#10-learning-and-implementation-roadmap).
 
 ## 3. Learning objectives and philosophy
 
@@ -50,7 +51,7 @@ The initial target is a small end-to-end prototype within one week of focused le
 
 - **Theory before implementation.** Understand a concept before building it.
 - **One learning milestone at a time.** Finish, verify and document a stage before starting the next.
-- **Mechanisms before frameworks.** Implement a small manual version of each core agentic AI capability before introducing abstractions such as LangChain, LangGraph or Spring AI. The fundamentals were built manually in Stages 1–7; LangChain and LangGraph follow in Stages 8 and 9 to reduce custom implementation complexity.
+- **Mechanisms before frameworks.** Implement a small manual version of each core agentic AI capability before introducing abstractions such as LangChain, LangGraph or Spring AI. The fundamentals were built manually in Stages 1–7; LangChain and LangGraph follow in Stages 9 and 10 to reduce custom implementation complexity.
 - **Relate each milestone to framework abstractions,** so the manual version explains what the framework does.
 - **Deterministic application behavior around probabilistic LLM outputs.** The backend decides; the model proposes.
 - **KISS, YAGNI and SOLID.** Avoid premature abstractions and unnecessary infrastructure.
@@ -156,7 +157,7 @@ This diagram shows **responsibilities**, not the current implementation and not 
 - Two separate Git repositories: frontend and backend.
 - The Agent application is a **modular monolith**; the MCP server will be a separately runnable and deployable application inside the backend repository.
 - **Provider-independent LLM integration:** features depend on `LlmProvider` and provider-independent types (`LlmMessage`, `LlmResponse`, `TokenUsage`), never on Gemini directly.
-- **Manual implementation before AI framework adoption.** Done for the fundamentals (Stages 1–7); frameworks are introduced from Stage 8.
+- **Manual implementation before AI framework adoption.** Done for the fundamentals (Stages 1–7); frameworks are introduced from Stage 9.
 - **Functional-first architecture with explicit dependency injection:** factory functions and closures, dependencies passed in manually (no DI framework), one composition root (`index.ts`). Classes only where they add something, such as `LlmError` and `HttpError` for `instanceof` checks.
 - **KISS, YAGNI and SOLID.** New modules are created only when an implementation requires them.
 
@@ -189,9 +190,9 @@ Keep feature-specific schemas and business logic within their owning feature.
 
 ### 5.5 Target MCP server
 
-A separate Node.js application exposing game capabilities, initially such as `search_games`, `get_game_details` and `get_upcoming_releases`. These names are proposed, not implemented contracts.
+A separate Node.js application exposing game capabilities. Implemented: `searchGames` over a static sample catalogue in `mcp-server/game-mcp-server/` (see [MCP server](#mcp-server)). Further tools, such as game details and upcoming releases, are proposed, not implemented contracts.
 
-The MCP server owns game-provider integration and tool input/output validation. It does not own LLM orchestration, conversation history or personalized memory. Choose the transport when implementing MCP: stdio is useful for local learning; Streamable HTTP is a candidate for independent network deployment.
+The MCP server owns game-provider integration and tool input/output validation. It does not own LLM orchestration, conversation history or personalized memory. The server uses stdio for local learning; Streamable HTTP remains a candidate for independent network deployment.
 
 ## 6. Technology stack
 
@@ -204,8 +205,8 @@ The MCP server owns game-provider integration and tool input/output validation. 
 | CORS                 | `cors` middleware, origin from `CORS_ORIGIN`                                                                    | In use                         |
 | Quality              | ESLint, type-aware linting, Prettier, TypeScript                                                                | In use                         |
 | Testing              | Node's built-in `node:test`, run through `tsx`                                                                  | In use                         |
-| AI frameworks        | LangChain and LangGraph (TypeScript)                                                                            | Planned (Stages 8–9)           |
-| MCP                  | Official TypeScript MCP SDK                                                                                     | Planned                        |
+| AI frameworks        | LangChain and LangGraph (TypeScript)                                                                            | Planned (Stages 9–10)          |
+| MCP                  | Official TypeScript MCP SDK v2 (`@modelcontextprotocol/server`), stdio transport                                | In use in `game-mcp-server`    |
 | Persistence          | PostgreSQL                                                                                                      | Proposed; finalize when needed |
 | Vector storage       | pgvector                                                                                                        | Proposed; finalize with RAG    |
 | Embeddings           | Provider/model to be selected separately                                                                        | Undecided                      |
@@ -219,7 +220,7 @@ Gemini is the current provider, not a permanent choice: features depend only on 
 ```text
 game-agent-backend/
 ├── .githooks/
-│   └── pre-push                  # Runs lint and format checks before every push
+│   └── pre-push                  # Runs lint and format checks for both projects before every push
 ├── .github/
 │   └── workflows/                # Empty: no CI workflows yet
 ├── agent/
@@ -284,12 +285,25 @@ game-agent-backend/
 │   └── tsconfig.build.json       # Production build; excludes test files
 ├── docs/                         # Placeholder
 ├── infrastructure/               # Placeholder
-├── mcp-server/                   # Placeholder: MCP server not implemented yet
+├── mcp-server/                   # One independent Node.js project per MCP server (not a package itself)
+│   └── game-mcp-server/          # Standalone MCP server: searchGames over sample data (own README)
+│       ├── src/
+│       │   ├── index.ts          # Entry point: serves the MCP server over stdio
+│       │   ├── server.ts         # createServer(): McpServer with its tools registered
+│       │   ├── server.test.ts    # Integration tests: SDK client and server, in memory
+│       │   ├── data/games.ts     # Static sample catalogue
+│       │   └── tools/
+│       │       ├── search-games.ts       # Schemas and search logic (no MCP SDK)
+│       │       └── search-games.test.ts
+│       ├── eslint.config.mjs, .prettierrc, .prettierignore
+│       ├── package.json, package-lock.json
+│       ├── tsconfig.json, tsconfig.build.json
+│       └── README.md
 ├── .gitignore
 └── README.md
 ```
 
-Implemented: validated environment configuration, CORS, centralized error handling, `GET /health` and `POST /api/chat` answered by the Gemini API through the `LlmProvider` abstraction, with multi-turn conversations and cumulative token accounting kept in memory, and token-budgeted context selection. The MCP server and all other target responsibilities are still placeholders. Do not treat planned modules as implemented.
+Implemented: validated environment configuration, CORS, centralized error handling, `GET /health` and `POST /api/chat` answered by the Gemini API through the `LlmProvider` abstraction, with multi-turn conversations and cumulative token accounting kept in memory, and token-budgeted context selection. The standalone MCP server is implemented but not yet used by the agent. All other target responsibilities are still placeholders. Do not treat planned modules as implemented.
 
 ## 8. Implementation details
 
@@ -357,7 +371,7 @@ Checking whether the context contains the call's numbers was considered and reje
 
 **Current limitations:**
 
-- Values chosen by the model (for example prices) come from its own knowledge and are unverified until real data tools exist (Stage 10).
+- Values chosen by the model (for example prices) come from its own knowledge and are unverified until real data tools exist (Stage 8).
 - The context can be vague (see the counterexample) or list items and values only by order (Test 1), so links between items and values are not guaranteed.
 - The final answer can contradict the tool result; this is not validated.
 - Calls without a Gemini `id` (handled with locally generated ids that are never sent) were not observed live.
@@ -422,6 +436,12 @@ Added in Stage 7. `AgentExecutor` (`features/agent/agent.executor.ts`) handles o
 The second call used the first call's result. The final answer, checked manually in the chat, was correct. The turn and the new conversation's cumulative usage were both 1562 / 120 / 1682, the exact sum of the three inferences.
 
 **Automated tests only (fake LLM, not validated live):** the inference and tool-call limits, oversized batch rejection, the 50-second deadline, `context_limit`, recoverable tool errors inside the loop and usage logging of failed runs. One successful live run shows that the loop works with Gemini, not that the model always chooses the right steps.
+
+### MCP server
+
+Added in Stage 8. `mcp-server/game-mcp-server/` is an independent Node.js project with its own dependencies, configuration, tests and README. It uses the official TypeScript MCP SDK v2 (`@modelcontextprotocol/server`) over **stdio**, and exposes one tool, `searchGames`: it searches a static six-game catalogue by genre (case-insensitive, `limit` 1–10) and returns `structuredContent` plus the same result as text. The prices are sample values for learning, not real prices. Unit and integration tests run with Vitest; the integration tests use the SDK's own client.
+
+**Integration with GameAgent is pending:** the agent doesn't connect to the server, and its only tool is still `calculate`. See the [server's README](mcp-server/game-mcp-server/README.md) for schemas, commands and MCP Inspector instructions.
 
 ### Conversation state
 
@@ -533,7 +553,7 @@ The LLM is a probabilistic component. Never assume that valid-looking model outp
 
 ## 10. Learning and implementation roadmap
 
-Stages 8–15 were reordered and renumbered after Stage 7. Each planned stage lists **learning objectives** (theory to understand), a **minimum deliverable** (what we commit to build) and **optional** enhancements (only if justified). The exact scope of a stage is confirmed when it begins.
+Stages 8–15 were reordered and renumbered after Stage 7 and again in Stage 8. Each planned stage lists **learning objectives** (theory to understand), a **minimum deliverable** (what we commit to build) and **optional** enhancements (only if justified). The exact scope of a stage is confirmed when it begins.
 
 ### Phase I — Application and LLM Fundamentals
 
@@ -597,26 +617,27 @@ Stages 8–15 were reordered and renumbered after Stage 7. Each planned stage li
   - Minimum deliverable: a bounded manual loop that feeds tool results back through context composition.
   - Delivered: a provider-independent `AgentExecutor` with inference, tool-call and duration limits, a forced final answer, all-or-nothing rejection of oversized batches, a deadline propagated to Gemini, context selection before every inference, summed token usage, per-inference metrics and tool-call debug logging. Validated live with two dependent tool rounds (see [Agent loop](#agent-loop)).
 
-### Phase IV — Frameworks and External Tools
+### Phase IV — External Tools and Frameworks
 
-| Stage | Name                         | Status  |
-| ----- | ---------------------------- | ------- |
-| 8     | LangChain                    | Planned |
-| 9     | LangGraph                    | Planned |
-| 10    | Model Context Protocol (MCP) | Planned |
+| Stage | Name                         | Status      |
+| ----- | ---------------------------- | ----------- |
+| 8     | Model Context Protocol (MCP) | In progress |
+| 9     | LangChain                    | Planned     |
+| 10    | LangGraph                    | Planned     |
 
-LangChain and LangGraph come now, after the fundamentals were implemented manually, to reduce custom implementation complexity.
+LangChain and LangGraph come after the fundamentals were implemented manually, to reduce custom implementation complexity.
 
-- **8 — LangChain.**
+- **8 — Model Context Protocol (MCP).**
+  - Learning objectives: MCP architecture and protocol, MCP client and server, tool discovery, tool invocation, transport selection.
+  - Minimum deliverable: the separate MCP server application with real external game data, used by the agent through an MCP client.
+  - Delivered so far: the standalone `game-mcp-server` (official SDK v2, stdio) with `searchGames` over static sample data, tested with the SDK client and MCP Inspector. Pending: integration with GameAgent and real game data.
+- **9 — LangChain.**
   - Learning objectives: model, message, tool and structured output abstractions, and how they map to the manual implementation.
   - Minimum deliverable: selected custom components replaced by LangChain where that reduces complexity, with the public API unchanged.
-- **9 — LangGraph.**
+- **10 — LangGraph.**
   - Learning objectives: graphs, nodes, edges, state, checkpoints and execution control.
   - Minimum deliverable: the agent loop on LangGraph, compared with the manual `AgentExecutor` (limits, deadline, token accounting).
   - Optional: compare with Spring AI and enterprise agent platforms.
-- **10 — Model Context Protocol (MCP).**
-  - Learning objectives: MCP architecture and protocol, MCP client and server, tool discovery, tool invocation, transport selection.
-  - Minimum deliverable: the separate MCP server application with real external game data, used by the agent through an MCP client.
 
 ### Phase V — Memory, Knowledge and Agent Architecture
 
@@ -658,7 +679,7 @@ LangChain and LangGraph come now, after the fundamentals were implemented manual
 | Agent evaluation and final-answer consistency             | 14    | Single-request reliability           |
 | System-wide production readiness                          | 15    | Building features for the first time |
 | Conceptual framework comparison (no framework in the app) | 4F    | Adding framework dependencies        |
-| Practical framework integration and evaluation            | 8, 9  | —                                    |
+| Practical framework integration and evaluation            | 9, 10 | —                                    |
 
 ## 11. API and frontend coordination
 
@@ -766,9 +787,11 @@ The API runs at <http://localhost:8000>. The server refuses to start, and lists 
 | `npm run format`       | Format files with Prettier          |
 | `npm run format:check` | Check formatting                    |
 
-The pre-push hook in `.githooks/` runs lint and the format check. Enable it once per clone with `git config core.hooksPath .githooks`. There are no CI workflows yet.
+The pre-push hook in `.githooks/` runs lint and the format check for `agent/` and `mcp-server/game-mcp-server/` (run `npm ci` in both first). Enable it once per clone with `git config core.hooksPath .githooks`. There are no CI workflows yet.
 
 Automated tests never call the real Gemini API and need no credentials: the Gemini provider tests mock `fetch`; the chat service and HTTP tests use a fake `LlmProvider` (and a silent fake logger); the store, usage, context and environment tests need no LLM at all.
+
+The MCP server has its own commands; see its [README](mcp-server/game-mcp-server/README.md).
 
 `agent/experiments/` holds local learning scripts (such as the original Gemini experiment). It is ignored by Git, ESLint and Prettier and is not part of the application.
 
