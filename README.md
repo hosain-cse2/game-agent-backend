@@ -2,7 +2,7 @@
 
 > A learning-first agentic AI backend for intelligent game discovery and personalized gaming assistance.
 
-**Status:** Stage 7 (Agent Loop) completed; Stage 8 (MCP) in progress: standalone server built, integration pending; Stages 4D and 5 in progress — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP server | **Language:** TypeScript
+**Status:** Stage 8 (MCP) completed; next: Stage 9 (LangChain); Stage 5 in progress — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP server | **Language:** TypeScript
 
 ## 1. Project vision
 
@@ -14,20 +14,20 @@ The initial target is a small end-to-end prototype within one week of focused le
 
 ## 2. Project status
 
-| Stage | Name                          | Status                                                               |
-| ----- | ----------------------------- | -------------------------------------------------------------------- |
-| 1     | Project Foundation            | Completed                                                            |
-| 2A    | Backend Chat API              | Completed                                                            |
-| 2B    | Frontend Integration          | Completed                                                            |
-| 3     | Direct LLM Integration        | Completed                                                            |
-| 4A    | Multi-turn LLM Communication  | Completed                                                            |
-| 4B    | Conversation State Management | Completed (in-memory)                                                |
-| 4C    | Tokens and Token Accounting   | Completed                                                            |
-| 4D    | Context Engineering           | **In progress** (implemented; 4D.6 validation partly done)           |
-| 5     | Structured Outputs            | **In progress** (reusable support; no feature uses it yet)           |
-| 6     | Native Tool Calling           | Completed                                                            |
-| 7     | Agent Loop                    | Completed                                                            |
-| 8     | Model Context Protocol (MCP)  | **In progress** (server and integration implemented; review pending) |
+| Stage | Name                          | Status                                                     |
+| ----- | ----------------------------- | ---------------------------------------------------------- |
+| 1     | Project Foundation            | Completed                                                  |
+| 2A    | Backend Chat API              | Completed                                                  |
+| 2B    | Frontend Integration          | Completed                                                  |
+| 3     | Direct LLM Integration        | Completed                                                  |
+| 4A    | Multi-turn LLM Communication  | Completed                                                  |
+| 4B    | Conversation State Management | Completed (in-memory)                                      |
+| 4C    | Tokens and Token Accounting   | Completed                                                  |
+| 4D    | Context Engineering           | Completed                                                  |
+| 5     | Structured Outputs            | **In progress** (reusable support; no feature uses it yet) |
+| 6     | Native Tool Calling           | Completed                                                  |
+| 7     | Agent Loop                    | Completed                                                  |
+| 8     | Model Context Protocol (MCP)  | Completed                                                  |
 
 **Implemented today:** a React chat UI (separate repository) talks to `POST /api/chat`, which answers multi-turn conversations with Gemini through a provider-independent `LlmProvider`. Conversation history and cumulative token usage are server-owned and kept **in memory**; each request sends only the newest complete turns that fit an estimated input token budget. The model can call a local tool (`calculate`) and, when `GAME_MCP_SERVER_PATH` is set, the tools of the standalone MCP server (`searchGames`) inside a bounded agent loop: up to 5 inferences, 10 executed tool calls and 50 seconds per message. Requests and LLM responses are validated at runtime, and failures map to safe, classified error responses.
 
@@ -101,7 +101,8 @@ How to read it:
 - **One request:** the controller validates the body, then `ChatService` loads the conversation and guards it against concurrent requests (`409`). The `AgentExecutor` selects the turns that fit the input budget, sends only those to the `LlmProvider`, runs any requested tools and repeats until the model answers or a limit forces a final answer. Only after a successful reply does `ChatService` add the new turn to the **complete** stored history and save it with the updated `ConversationUsage` in one `update()`.
 - **Token usage** flows from Gemini's `usageMetadata` → `GeminiProvider` (validated, mapped to `TokenUsage`) → `AgentExecutor` (summed over the run's inferences) → `ChatService` → `addTurnUsage()` → `ConversationStore`. It is logged, never returned to the client.
 - **Errors** from validation, the service or the provider are thrown and turned into safe JSON responses by the central error handler (the dotted arrow covers errors raised anywhere in the request).
-- **Composition root:** `index.ts` validates the environment, creates the `GeminiProvider` and the `ConversationStore` once and injects them into `createApp()`. It is the only file that knows Gemini is in use.
+- **Composition root:** `index.ts` validates the environment, creates the `GeminiProvider`, the `ConversationStore` and the tool registry (local tools, plus the MCP server's tools when configured) once and injects them into `createApp()`. It is the only file that knows Gemini and the game MCP server are in use.
+- **MCP (optional):** external tools reach `game-mcp-server` through the MCP client over stdio; see [MCP integration](#mcp-integration).
 
 ### 5.2 Target architecture (not implemented)
 
@@ -157,7 +158,7 @@ This diagram shows **responsibilities**, not the current implementation and not 
 **Confirmed** (in force now):
 
 - Two separate Git repositories: frontend and backend.
-- The Agent application is a **modular monolith**; the MCP server will be a separately runnable and deployable application inside the backend repository.
+- The Agent application is a **modular monolith**; the MCP server is a separately runnable and deployable application inside the backend repository.
 - **Provider-independent LLM integration:** features depend on `LlmProvider` and provider-independent types (`LlmMessage`, `LlmResponse`, `TokenUsage`), never on Gemini directly.
 - **Manual implementation before AI framework adoption.** Done for the fundamentals (Stages 1–7); frameworks are introduced from Stage 9.
 - **Functional-first architecture with explicit dependency injection:** factory functions and closures, dependencies passed in manually (no DI framework), one composition root (`index.ts`). Classes only where they add something, such as `LlmError` and `HttpError` for `instanceof` checks.
@@ -212,7 +213,7 @@ The MCP server owns game-provider integration and tool input/output validation. 
 | Persistence          | PostgreSQL                                                                                                      | Proposed; finalize when needed |
 | Vector storage       | pgvector                                                                                                        | Proposed; finalize with RAG    |
 | Embeddings           | Provider/model to be selected separately                                                                        | Undecided                      |
-| Game data            | Real external game API                                                                                          | Provider not yet selected      |
+| Game data            | Real external game API                                                                                          | Planned (Stage 13)             |
 | Infrastructure       | Docker and GitHub Actions; deployment target undecided                                                          | Planned                        |
 
 Gemini is the current provider, not a permanent choice: features depend only on `LlmProvider`, so another provider can replace it by implementing that interface and changing one line in `index.ts`. Do not assume an AI coding-assistant subscription provides application API credits; application credentials and billing are separate. Keep provider credentials exclusively on the backend.
@@ -313,7 +314,7 @@ game-agent-backend/
 └── README.md
 ```
 
-Implemented: validated environment configuration, CORS, centralized error handling, `GET /health` and `POST /api/chat` answered by the Gemini API through the `LlmProvider` abstraction, with multi-turn conversations and cumulative token accounting kept in memory, and token-budgeted context selection. The standalone MCP server is implemented but not yet used by the agent. All other target responsibilities are still placeholders. Do not treat planned modules as implemented.
+Implemented: validated environment configuration, CORS, centralized error handling, `GET /health` and `POST /api/chat` answered by the Gemini API through the `LlmProvider` abstraction, with multi-turn conversations and cumulative token accounting kept in memory, and token-budgeted context selection. The agent uses the standalone MCP server's tools when `GAME_MCP_SERVER_PATH` is set. All other target responsibilities are still placeholders. Do not treat planned modules as implemented.
 
 ## 8. Implementation details
 
@@ -381,7 +382,7 @@ Checking whether the context contains the call's numbers was considered and reje
 
 **Current limitations:**
 
-- Values chosen by the model (for example prices) come from its own knowledge and are unverified until real data tools exist (Stage 8).
+- Values the model chooses itself (for example prices without a tool) come from its own knowledge and are unverified. `searchGames` (Stage 8) returns sample catalogue prices, not real ones.
 - The context can be vague (see the counterexample) or list items and values only by order (Test 1), so links between items and values are not guaranteed.
 - The final answer can contradict the tool result; this is not validated.
 - Calls without a Gemini `id` (handled with locally generated ids that are never sent) were not observed live.
@@ -455,7 +456,17 @@ GameAgent connects to it when `GAME_MCP_SERVER_PATH` is set (see [MCP integratio
 
 ### MCP integration
 
-Added in Stage 8 (8.6, implemented; review in 8.7 pending). GameAgent is an MCP **client**: it starts the standalone server as a child process, discovers its tools once and offers them to the model next to `calculate`. The registry, the `AgentExecutor` and the LLM provider know nothing about MCP: only `integrations/mcp` imports the SDK (`@modelcontextprotocol/client` v2).
+Added in Stage 8 (8.6 integration, 8.7 review). GameAgent is an MCP **client**: it starts the standalone server as a child process, discovers its tools once and offers them to the model next to `calculate`. The registry, the `AgentExecutor` and the LLM provider know nothing about MCP: only `integrations/mcp` imports the SDK (`@modelcontextprotocol/client` v2).
+
+**Roles.**
+
+| MCP role   | In GameAgent                                        | Responsible for                                                                                           |
+| ---------- | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| **Host**   | The agent application (`index.ts`, `AgentExecutor`) | Owns the LLM, conversation, context and limits; decides which tool calls run; starts and stops the client |
+| **Client** | `integrations/mcp` (one SDK `Client`)               | One connection to one server: handshake, discovery, `tools/call`, timeouts, result and error mapping      |
+| **Server** | `mcp-server/game-mcp-server`                        | Tool definitions, tool-specific input validation, execution and data                                      |
+
+**Transport: stdio.** The client starts the server as a child process and exchanges JSON-RPC messages over its stdin and stdout, one message per line. The server logs only to stderr, because anything on stdout would be read as a protocol message.
 
 **Configuration.** Optional `GAME_MCP_SERVER_PATH`: the server's built entry file, relative to `agent/` (e.g. `../mcp-server/game-mcp-server/dist/index.js`). Unset means MCP is disabled and GameAgent runs with `calculate` only. Build the server first (`cd mcp-server/game-mcp-server && npm ci && npm run build`).
 
@@ -617,22 +628,23 @@ Stages 8–15 were reordered and renumbered after Stage 7 and again in Stage 8. 
 
 ### Phase II — Conversation and Context Management
 
-| Stage | Name                                  | Status      |
-| ----- | ------------------------------------- | ----------- |
-| 4A    | Multi-turn LLM Communication          | Completed   |
-| 4B    | Conversation State Management         | Completed   |
-| 4C    | Tokens and Token Accounting           | Completed   |
-| 4D    | Context Engineering                   | In progress |
-| 4E    | Inference Reliability                 | Planned     |
-| 4F    | Verification and Framework Comparison | Planned     |
+| Stage | Name                                  | Status    |
+| ----- | ------------------------------------- | --------- |
+| 4A    | Multi-turn LLM Communication          | Completed |
+| 4B    | Conversation State Management         | Completed |
+| 4C    | Tokens and Token Accounting           | Completed |
+| 4D    | Context Engineering                   | Completed |
+| 4E    | Inference Reliability                 | Planned   |
+| 4F    | Verification and Framework Comparison | Planned   |
 
 - **4A — Multi-turn LLM Communication.** Delivered: the full ordered history is sent to the stateless `LlmProvider` on every call (bounded since 4D); the frontend continues conversations. Learned: LLM statelessness, message roles, history replay.
 - **4B — Conversation State Management (in-memory).** Delivered: server-owned history keyed by `conversationId`, in-memory `ConversationStore` with frozen copies, `404` for unknown IDs, per-conversation in-flight guard (`409`); the frontend sends `conversationId` back. Durable persistence is Stage 11.
 - **4C — Tokens and Token Accounting.** Delivered: provider-independent `TokenUsage`, cumulative per-conversation `ConversationUsage`, usage logging with a shortened ID, verified model limits. Learned: tokenization, context windows, cumulative token growth, model capacity vs. application limits.
-- **4D — Context Engineering (in progress).**
+- **4D — Context Engineering.**
   - Learning objectives: context engineering fundamentals; context composition and prioritization; context windows vs. application token budgets; sliding windows; message trimming; summarization strategies; context selection.
-  - Implemented: local token estimation, a validated input budget, a sliding window of complete turns, and estimated vs. actual diagnostics, with tests (see [Context engineering](#context-engineering)).
-  - 4D.6: one live English sample checked the estimation defaults and history trimming. Pending: other languages and code.
+  - Minimum deliverable: one context management strategy in the backend, with tests and verification.
+  - Delivered: local token estimation, a validated input budget, a sliding window of complete turns, and estimated vs. actual diagnostics, with tests (see [Context engineering](#context-engineering)). Verified (4D.6) with one live English sample: history trimming worked and the estimate was safe (about 1.7 times the actual count).
+  - Not validated: estimation for other languages and for code. This is beyond the minimum deliverable and remains a documented limitation of [Context engineering](#context-engineering).
   - Optional: additional strategies (for example summarization) only if the first one proves insufficient.
 - **4E — Inference Reliability.**
   - Learning objectives: timeouts, failure classification, transient vs. permanent failures, bounded retries, backoff, fallback strategies.
@@ -654,6 +666,8 @@ Stages 8–15 were reordered and renumbered after Stage 7 and again in Stage 8. 
 - **5 — Structured Outputs and Deterministic Validation.**
   - Learning objectives: probabilistic vs. deterministic behavior; structured outputs; JSON schemas; constrained generation; runtime schema validation; deterministic business rules; invalid-output recovery; error handling and bounded re-prompting.
   - Minimum deliverable: one structured response validated at runtime, with a bounded recovery path for invalid output.
+  - Delivered: reusable structured output support: `outputFormat` mapped to Gemini's `responseFormat`, `generateStructured()` with Zod validation, `invalid_json` and `schema_mismatch` errors, and schema tokens reserved in context selection, tested with a fake provider (see [Structured output](#structured-output)).
+  - Missing: (1) a bounded recovery path: invalid output fails with `502` and is never re-prompted; (2) a structured response used by a feature: `POST /api/chat` still returns free-form text, and structured output has not been checked against the live Gemini API.
 - **6 — Manual Tool Calling.**
   - Learning objectives: tool definitions, tool registry, tool selection, tool argument validation, deterministic tool execution, returning tool results to the LLM.
   - Minimum deliverable: a small allowlisted registry with one or two validated tools and one tool round trip.
@@ -665,18 +679,19 @@ Stages 8–15 were reordered and renumbered after Stage 7 and again in Stage 8. 
 
 ### Phase IV — External Tools and Frameworks
 
-| Stage | Name                         | Status      |
-| ----- | ---------------------------- | ----------- |
-| 8     | Model Context Protocol (MCP) | In progress |
-| 9     | LangChain                    | Planned     |
-| 10    | LangGraph                    | Planned     |
+| Stage | Name                         | Status    |
+| ----- | ---------------------------- | --------- |
+| 8     | Model Context Protocol (MCP) | Completed |
+| 9     | LangChain                    | Next      |
+| 10    | LangGraph                    | Planned   |
 
 LangChain and LangGraph come after the fundamentals were implemented manually, to reduce custom implementation complexity.
 
 - **8 — Model Context Protocol (MCP).**
   - Learning objectives: MCP architecture and protocol, MCP client and server, tool discovery, tool invocation, transport selection.
   - Minimum deliverable: the separate MCP server application with real external game data, used by the agent through an MCP client.
-  - Delivered so far: the standalone `game-mcp-server` (official SDK v2, stdio) with `searchGames` over static sample data, tested with the SDK client and MCP Inspector. Then (8.6) integrated into GameAgent through an MCP client over stdio; pending the Stage 8.7 review. Still pending: real game data.
+  - Delivered: the standalone `game-mcp-server` (official SDK v2, stdio) with `searchGames`, tested with the SDK client and MCP Inspector (8.5); GameAgent as MCP client over stdio, with startup discovery, JSON Schema pass-through, server-side validation, timeouts, cancellation and graceful shutdown (8.6); final review and documentation (8.7).
+  - Deviation: the server uses a static sample catalogue instead of real external game data; real data integration moves to Stage 13.
 - **9 — LangChain.**
   - Learning objectives: model, message, tool and structured output abstractions, and how they map to the manual implementation.
   - Minimum deliverable: selected custom components replaced by LangChain where that reduces complexity, with the public API unchanged.
@@ -701,7 +716,7 @@ LangChain and LangGraph come after the fundamentals were implemented manually, t
   - Minimum deliverable: one minimal end-to-end RAG flow.
 - **13 — Advanced Agent Architecture.**
   - Learning objectives: combining tools, conversation history, memory and RAG; more advanced orchestration patterns only where justified.
-  - Minimum deliverable: personalized game recommendations as structured responses, validated response blocks and game cards in the conversational UI.
+  - Minimum deliverable: personalized game recommendations as structured responses, validated response blocks and game cards in the conversational UI, based on real external game data integrated through the MCP server (replacing the static sample catalogue; the provider is not selected yet).
 
 ### Phase VI — Reliability and Production
 
@@ -837,6 +852,13 @@ The API runs at <http://localhost:8000>. The server refuses to start, and lists 
 The pre-push hook in `.githooks/` runs lint and the format check for `agent/` and `mcp-server/game-mcp-server/` (run `npm ci` in both first). Enable it once per clone with `git config core.hooksPath .githooks`. There are no CI workflows yet.
 
 Automated tests never call the real Gemini API and need no credentials: the Gemini provider tests mock `fetch`; the chat service and HTTP tests use a fake `LlmProvider` (and a silent fake logger); the store, usage, context and environment tests need no LLM at all. MCP tests use an in-memory MCP server; one test starts the real built `game-mcp-server` over stdio and is skipped (shown as skipped) if it isn't built.
+
+To run with MCP tools, build the server once and set the path in `agent/.env`, then start the backend as usual (without the variable, MCP is disabled):
+
+```bash
+cd mcp-server/game-mcp-server && npm ci && npm run build
+# agent/.env: GAME_MCP_SERVER_PATH=../mcp-server/game-mcp-server/dist/index.js
+```
 
 The MCP server has its own commands; see its [README](mcp-server/game-mcp-server/README.md).
 
