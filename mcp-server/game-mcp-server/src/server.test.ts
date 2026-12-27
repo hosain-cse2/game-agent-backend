@@ -91,7 +91,7 @@ describe('game-mcp-server', () => {
     it('treats no matches as a successful, empty result', async () => {
         const result = await connection.client.callTool({
             name: 'searchGames',
-            arguments: { genre: 'Racing', limit: 3 },
+            arguments: { genre: 'Knitting', limit: 3 },
         })
 
         expect(result.isError).toBeFalsy()

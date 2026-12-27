@@ -2,7 +2,7 @@
 
 An MCP server that exposes gaming-related tools to MCP clients over stdio. It is an independent Node.js project: it has its own dependencies, configuration, tests and documentation, and the GameAgent backend starts it as a child process when `GAME_MCP_SERVER_PATH` is set (see the backend README, _MCP integration_).
 
-It currently has one tool, `searchGames`, which searches a small **static sample catalogue**.
+It currently has one tool, `searchGames`, which searches a **static sample catalogue** of 300 games in 20 genres.
 
 ## Technology stack
 
@@ -23,7 +23,8 @@ game-mcp-server/
 │   ├── server.ts                 # createServer(): McpServer with its tools registered
 │   ├── server.test.ts            # Integration tests: SDK client ↔ server, in memory
 │   ├── data/
-│   │   └── games.ts              # Static sample catalogue
+│   │   ├── games.ts              # Static sample catalogue (300 games, 20 genres)
+│   │   └── games.test.ts         # Catalogue checks: size, genres, unique ids, prices
 │   └── tools/
 │       ├── search-games.ts       # Schemas and search logic (no MCP SDK)
 │       └── search-games.test.ts  # Unit tests
@@ -45,10 +46,10 @@ Search a sample game catalogue by genre and return matching games with sample pr
 
 **Input**
 
-| Field   | Type    | Rules                                                        |
-| ------- | ------- | ------------------------------------------------------------ |
-| `genre` | string  | Required. Trimmed, then must not be empty. Case-insensitive. |
-| `limit` | integer | Required. 1 to 10.                                           |
+| Field   | Type    | Rules                                                                                    |
+| ------- | ------- | ---------------------------------------------------------------------------------------- |
+| `genre` | string  | Required. Trimmed, then must not be empty. Case-insensitive. One of the 20 genres below. |
+| `limit` | integer | Required. 1 to 10.                                                                       |
 
 **Output** (`structuredContent`, also returned as JSON text in `content`):
 
@@ -109,16 +110,17 @@ Games keep the catalogue's order. No match is a successful call with `{ "games":
 
 ## Sample data
 
-| Game            | Genre     | Sample price (EUR) |
-| --------------- | --------- | -----------------: |
-| Baldur's Gate 3 | RPG       |              59.99 |
-| The Witcher 3   | RPG       |              29.99 |
-| Skyrim          | RPG       |              39.99 |
-| Hades           | Roguelike |              24.99 |
-| Civilization VI | Strategy  |              29.99 |
-| Portal 2        | Puzzle    |               9.99 |
+The catalogue has **300 games in 20 genres, 15 per genre**. Each game has exactly one genre:
 
-The prices are **sample values for learning purposes, not verified or live market prices**. The catalogue is fixed in code: six games, exact genre matches only (no partial matches or synonyms), no database and no external API.
+| Genres                                                            |
+| ----------------------------------------------------------------- |
+| RPG, Action, Adventure, Shooter, Strategy, Simulation, Sports     |
+| Racing, Puzzle, Platformer, Fighting, Horror, Roguelike, Survival |
+| Sandbox, Stealth, Rhythm, Metroidvania, Visual Novel, Party       |
+
+The games are real titles; the full list is in `src/data/games.ts`, grouped by genre. Ids are derived from the names (`"Baldur's Gate 3"` → `baldurs-gate-3`). The tool's `genre` description lists every genre, so the model knows which values match.
+
+The prices are **sample values for learning purposes, not verified or live market prices**. The catalogue is fixed in code: exact genre matches only (no partial matches or synonyms), no database and no external API.
 
 ## Commands
 
