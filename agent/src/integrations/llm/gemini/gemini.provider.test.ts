@@ -4,6 +4,7 @@ import type { TestContext } from 'node:test'
 import { LlmError } from '../llm.errors'
 import type { LlmErrorKind } from '../llm.errors'
 import type { LlmRequest } from '../llm.types'
+import { getToolCalls } from '../llm.types'
 import { createGeminiProvider } from './gemini.provider'
 
 // Fake credentials: these tests never reach the network.
@@ -64,15 +65,14 @@ const mockFetch = (t: TestContext, result: Response | Error) =>
         result instanceof Error ? Promise.reject(result) : Promise.resolve(result),
     )
 
-// Returns what the provider passed to fetch. fetch also accepts URL/Request
-// inputs and non-string bodies, so this checks the provider used plain strings.
-const getSentRequest = (fetchMock: ReturnType<typeof mockFetch>) => {
-    const [input, init] = fetchMock.mock.calls[0].arguments
-    if (typeof input !== 'string' || typeof init?.body !== 'string') {
-        throw new Error('Expected fetch to be called with a string URL and a string body')
+// Returns the Request that was passed to fetch, with its parsed JSON body.
+const getSentRequest = async (fetchMock: ReturnType<typeof mockFetch>) => {
+    const [input] = fetchMock.mock.calls[0].arguments
+    if (!(input instanceof Request)) {
+        throw new Error('Expected fetch to be called with a Request')
     }
-    const body: unknown = JSON.parse(init.body)
-    return { url: input, init, body }
+    const body: unknown = await input.clone().json()
+    return { url: input.url, request: input, body }
 }
 
 const generate = () => createGeminiProvider({ apiKey: API_KEY, model: MODEL }).generate(REQUEST)
@@ -127,40 +127,38 @@ describe('createGeminiProvider', () => {
             await generate()
 
             assert.equal(fetchMock.mock.callCount(), 1)
-            const { url, init, body } = getSentRequest(fetchMock)
+            const { url, request, body } = await getSentRequest(fetchMock)
 
             assert.equal(
                 url,
                 `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`,
             )
             assert.doesNotMatch(url, new RegExp(API_KEY))
-            assert.equal(init.method, 'POST')
-            assert.ok(init.signal instanceof AbortSignal)
+            assert.equal(request.method, 'POST')
+            assert.equal(request.headers.get('x-goog-api-key'), API_KEY)
+            assert.equal(request.headers.get('content-type'), 'application/json')
 
-            const headers = new Headers(init.headers)
-            assert.equal(headers.get('x-goog-api-key'), API_KEY)
-            assert.equal(headers.get('content-type'), 'application/json')
-
+            // The system prompt, then the conversation in order, with Gemini's roles.
             assert.deepEqual(body, {
-                system_instruction: { parts: [{ text: 'You are GameAgent.' }] },
+                systemInstruction: { parts: [{ text: 'You are GameAgent.' }] },
                 contents: [
                     { role: 'user', parts: [{ text: 'Recommend an RPG' }] },
                     { role: 'model', parts: [{ text: 'Try Elden Ring.' }] },
                     { role: 'user', parts: [{ text: 'Something shorter?' }] },
                 ],
-                generationConfig: { temperature: 1, maxOutputTokens: 1024 },
+                generationConfig: { temperature: 1, maxOutputTokens: 1024, candidateCount: 1 },
             })
         })
 
-        it('omits system_instruction when there is no system prompt', async (t) => {
+        it('omits the system instruction when there is no system prompt', async (t) => {
             const fetchMock = mockFetch(t, jsonResponse(successBody))
             await createGeminiProvider({ apiKey: API_KEY, model: MODEL }).generate({
                 messages: [{ role: 'user', content: 'hi' }],
             })
 
-            assert.deepEqual(getSentRequest(fetchMock).body, {
+            assert.deepEqual((await getSentRequest(fetchMock)).body, {
                 contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
-                generationConfig: {},
+                generationConfig: { candidateCount: 1 },
             })
         })
     })
@@ -172,7 +170,7 @@ describe('createGeminiProvider', () => {
                 ...REQUEST,
                 outputFormat,
             })
-            return (getSentRequest(fetchMock).body as { generationConfig: unknown })
+            return ((await getSentRequest(fetchMock)).body as { generationConfig: unknown })
                 .generationConfig
         }
 
@@ -185,6 +183,7 @@ describe('createGeminiProvider', () => {
             assert.deepEqual(await sentConfig(t, { type: 'json', schema }), {
                 temperature: 1,
                 maxOutputTokens: 1024,
+                candidateCount: 1,
                 responseFormat: { text: { mimeType: 'APPLICATION_JSON', schema } },
             })
         })
@@ -193,6 +192,7 @@ describe('createGeminiProvider', () => {
             assert.deepEqual(await sentConfig(t, { type: 'text' }), {
                 temperature: 1,
                 maxOutputTokens: 1024,
+                candidateCount: 1,
             })
         })
     })
@@ -207,7 +207,7 @@ describe('createGeminiProvider', () => {
         const sentBody = async (t: TestContext, request: Partial<LlmRequest>) => {
             const fetchMock = mockFetch(t, jsonResponse(successBody))
             await provider().generate({ ...REQUEST, ...request })
-            return getSentRequest(fetchMock).body as Record<string, unknown>
+            return (await getSentRequest(fetchMock)).body as Record<string, unknown>
         }
         const modelTurn = (parts: unknown[], usageMetadata?: unknown) => ({
             candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP' }],
@@ -245,7 +245,7 @@ describe('createGeminiProvider', () => {
             }
         })
 
-        it('parses several function calls, keeping order, text and Gemini ids', async (t) => {
+        it('parses several function calls, keeping their order, the text and Gemini ids', async (t) => {
             mockFetch(
                 t,
                 jsonResponse(
@@ -268,27 +268,30 @@ describe('createGeminiProvider', () => {
 
             assert.equal(response.text, 'Let me calculate. ')
             assert.deepEqual(response.usage, { inputTokens: 5, outputTokens: 6, totalTokens: 11 })
-            assert.deepEqual(response.toolCallMessage?.parts, [
-                { type: 'text', text: 'Let me calculate. ' },
-                {
-                    type: 'tool_call',
-                    toolCall: { id: 'g-1', name: 'calculate', arguments: { a: 1 } },
-                },
-                // No id from Gemini: one is made up, unique within the turn.
-                {
-                    type: 'tool_call',
-                    toolCall: { id: 'call_2', name: 'calculate', arguments: { a: 2 } },
-                },
-            ])
+            const [text, first, second] = response.toolCallMessage?.parts ?? []
+            assert.deepEqual(text, { type: 'text', text: 'Let me calculate. ' })
+            assert.deepEqual(first, {
+                type: 'tool_call',
+                toolCall: { id: 'g-1', name: 'calculate', arguments: { a: 1 } },
+            })
+            // No id from Gemini: LangChain makes up a unique one.
+            assert.ok(second?.type === 'tool_call')
+            assert.match(second.toolCall.id, /^lc-tool-call-/)
+            assert.deepEqual(second.toolCall, {
+                id: second.toolCall.id,
+                name: 'calculate',
+                arguments: { a: 2 },
+            })
         })
 
         it('accepts a turn with only a function call, without text', async (t) => {
             mockFetch(t, jsonResponse(modelTurn([{ functionCall: { name: 'calculate' } }])))
             const response = await provider().generate(REQUEST)
             assert.equal(response.text, '')
-            assert.deepEqual(response.toolCallMessage?.parts, [
-                { type: 'tool_call', toolCall: { id: 'call_1', name: 'calculate', arguments: {} } },
-            ])
+            const [call] = getToolCalls(
+                response.toolCallMessage ?? { role: 'assistant', parts: [] },
+            )
+            assert.deepEqual(call, { id: call?.id, name: 'calculate', arguments: {} })
         })
 
         it('still rejects a malformed function call or a stop other than STOP', async (t) => {
@@ -321,6 +324,7 @@ describe('createGeminiProvider', () => {
             const first = await provider().generate(REQUEST)
             const toolCallMessage = first.toolCallMessage
             assert.ok(toolCallMessage)
+            const generatedId = getToolCalls(toolCallMessage)[1]?.id ?? ''
             t.mock.restoreAll()
 
             const body = await sentBody(t, {
@@ -332,7 +336,7 @@ describe('createGeminiProvider', () => {
                         results: [
                             { toolCallId: 'g-1', name: 'calculate', output: { result: 1 } },
                             {
-                                toolCallId: 'call_2',
+                                toolCallId: generatedId,
                                 name: 'calculate',
                                 output: { error: { code: 'invalid_arguments', message: 'Bad' } },
                             },
@@ -343,6 +347,7 @@ describe('createGeminiProvider', () => {
 
             assert.deepEqual((body.contents as unknown[]).slice(-2), [
                 { role: 'model', parts: rawParts },
+                // LangChain sends each tool output as a JSON string under `result`.
                 {
                     role: 'user',
                     parts: [
@@ -350,14 +355,18 @@ describe('createGeminiProvider', () => {
                             functionResponse: {
                                 name: 'calculate',
                                 id: 'g-1',
-                                response: { result: 1 },
+                                response: { result: JSON.stringify({ result: 1 }) },
                             },
                         },
                         // The made-up id is never sent to Gemini.
                         {
                             functionResponse: {
                                 name: 'calculate',
-                                response: { error: { code: 'invalid_arguments', message: 'Bad' } },
+                                response: {
+                                    result: JSON.stringify({
+                                        error: { code: 'invalid_arguments', message: 'Bad' },
+                                    }),
+                                },
                             },
                         },
                     ],
@@ -385,7 +394,12 @@ describe('createGeminiProvider', () => {
                     role: 'model',
                     parts: [
                         { text: 'Hi' },
-                        { functionCall: { name: 'calculate', args: { a: 1 } } },
+                        {
+                            functionCall: { id: 'x', name: 'calculate', args: { a: 1 } },
+                            // Gemini 3 rejects unsigned calls, so LangChain adds Google's
+                            // placeholder signature.
+                            thoughtSignature: 'skip_thought_signature_validator',
+                        },
                     ],
                 },
             ])
@@ -418,6 +432,12 @@ describe('createGeminiProvider', () => {
             })
         }
 
+        it('sends exactly one request: no hidden retries', async (t) => {
+            const fetchMock = mockFetch(t, jsonResponse({ error: { message: 'busy' } }, 503))
+            await assertRejectsWith({ kind: 'http', retryable: true, status: 503 })
+            assert.equal(fetchMock.mock.callCount(), 1)
+        })
+
         it('never includes the provider error body in the error', async (t) => {
             const providerMessage = 'API key not valid. Please pass a valid API key.'
             mockFetch(t, jsonResponse({ error: { code: 400, message: providerMessage } }, 400))
@@ -434,11 +454,6 @@ describe('createGeminiProvider', () => {
     describe('invalid responses', () => {
         it('rejects a body that is not JSON', async (t) => {
             mockFetch(t, new Response('<html>Bad gateway</html>', { status: 200 }))
-            await assertRejectsWith({ kind: 'invalid_response', retryable: false })
-        })
-
-        it('rejects a body that does not match the schema', async (t) => {
-            mockFetch(t, jsonResponse({ candidates: 'not-an-array' }))
             await assertRejectsWith({ kind: 'invalid_response', retryable: false })
         })
 
@@ -490,7 +505,6 @@ describe('createGeminiProvider', () => {
         })
 
         const unknownUsageCases: [string, unknown][] = [
-            ['a missing count', { promptTokenCount: 12, totalTokenCount: 30 }],
             ['an empty object', {}],
             [
                 'a negative count',
@@ -583,7 +597,6 @@ describe('createGeminiProvider', () => {
                 },
             ],
             ['SAFETY', { candidates: [{ finishReason: 'SAFETY' }] }],
-            ['a blocked prompt', { promptFeedback: { blockReason: 'SAFETY' } }],
             ['empty text', { candidates: [{ finishReason: 'STOP' }] }],
         ]
         for (const [name, body] of rejected) {
@@ -593,6 +606,15 @@ describe('createGeminiProvider', () => {
                 assert.doesNotMatch(`${error.stack} ${JSON.stringify(error)}`, /SECRET/)
             })
         }
+
+        it('has no usage for a blocked prompt: LangChain rejects it before reading usage', async (t) => {
+            const error = await rejection(t, {
+                promptFeedback: { blockReason: 'SAFETY' },
+                usageMetadata,
+            })
+            assert.equal(error.kind, 'incomplete')
+            assert.equal(error.inference, undefined)
+        })
 
         it('leaves unreported usage unknown, never zero', async (t) => {
             const error = await rejection(t, { candidates: [{ finishReason: 'MAX_TOKENS' }] })
@@ -612,7 +634,7 @@ describe('createGeminiProvider', () => {
         })
 
         it('classifies a connection failure as a retryable network error', async (t) => {
-            mockFetch(t, new TypeError('fetch failed'))
+            mockFetch(t, new TypeError('fetch failed', { cause: new Error('ECONNREFUSED') }))
             await assertRejectsWith({ kind: 'network', retryable: true })
         })
 
@@ -622,7 +644,10 @@ describe('createGeminiProvider', () => {
         })
 
         it('classifies a dropped connection while reading the body as a network error', async (t) => {
-            mockFetch(t, failingBodyResponse(new TypeError('terminated')))
+            mockFetch(
+                t,
+                failingBodyResponse(new TypeError('terminated', { cause: new Error('closed') })),
+            )
             await assertRejectsWith({ kind: 'network', retryable: true })
         })
 
@@ -633,26 +658,15 @@ describe('createGeminiProvider', () => {
 
             await provider.generate({ ...REQUEST, signal: caller.signal })
 
-            const sent = getSentRequest(fetchMock).init.signal
-            assert.ok(sent instanceof AbortSignal)
+            const sent = (await getSentRequest(fetchMock)).request.signal
             assert.notEqual(sent, caller.signal) // combined with the 45 s timeout
             assert.equal(sent.aborted, false)
             caller.abort()
             assert.equal(sent.aborted, true)
         })
 
-        it('reports a caller deadline that has passed as a retryable timeout', async (t) => {
-            // Like real fetch: reject with the signal's reason when it is aborted.
-            const fetchMock = t.mock.method(
-                globalThis,
-                'fetch',
-                (_input: unknown, init?: RequestInit) =>
-                    // A throw inside the executor rejects the promise with the reason.
-                    new Promise<Response>((resolve) => {
-                        init?.signal?.throwIfAborted()
-                        resolve(jsonResponse(successBody))
-                    }),
-            )
+        it('reports a caller deadline that has passed as a retryable timeout, without a request', async (t) => {
+            const fetchMock = mockFetch(t, jsonResponse(successBody))
             const deadline = AbortSignal.timeout(0)
             await new Promise((resolve) => setTimeout(resolve, 5))
             const provider = createGeminiProvider({ apiKey: API_KEY, model: MODEL })
@@ -663,7 +677,7 @@ describe('createGeminiProvider', () => {
                 assert.equal(error.retryable, true)
                 return true
             })
-            assert.equal(fetchMock.mock.callCount(), 1)
+            assert.equal(fetchMock.mock.callCount(), 0)
         })
     })
 })

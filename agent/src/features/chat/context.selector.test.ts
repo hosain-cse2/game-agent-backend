@@ -198,10 +198,15 @@ describe('selectContext', () => {
                 schema,
             )
 
-            const [, init] = fetchMock.mock.calls[0].arguments as unknown as [string, RequestInit]
-            const sent = JSON.parse(init.body as string) as {
-                generationConfig: { responseFormat: { text: { schema: unknown } } }
-            }
+            const [request] = fetchMock.mock.calls[0].arguments
+            assert.ok(request instanceof Request)
+            const sent = z
+                .object({
+                    generationConfig: z.object({
+                        responseFormat: z.object({ text: z.object({ schema: z.unknown() }) }),
+                    }),
+                })
+                .parse(await request.json())
             const sentSchema = JSON.stringify(sent.generationConfig.responseFormat.text.schema)
             // 1 character = 1 token here, so reserving it twice would double the difference.
             assert.equal(
