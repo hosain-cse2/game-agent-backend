@@ -2,7 +2,7 @@
 
 > A learning-first agentic AI backend for intelligent game discovery and personalized gaming assistance.
 
-**Status:** Stage 8 (MCP) completed; next: Stage 9 (LangChain); Stage 5 in progress — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP server | **Language:** TypeScript
+**Status:** Stage 8 (MCP) completed; Stage 9 (LangChain) in progress: 9.2 completed, next 9.3 (Structured Output); Stage 5 in progress — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP server | **Language:** TypeScript
 
 ## 1. Project vision
 
@@ -31,7 +31,7 @@ The initial target is a small end-to-end prototype within one week of focused le
 
 **Implemented today:** a React chat UI (separate repository) talks to `POST /api/chat`, which answers multi-turn conversations with Gemini through a provider-independent `LlmProvider`. Conversation history and cumulative token usage are server-owned and kept **in memory**; each request sends only the newest complete turns that fit an estimated input token budget. The model can call a local tool (`calculate`) and, when `GAME_MCP_SERVER_PATH` is set, the tools of the standalone MCP server (`searchGames`) inside a bounded agent loop: up to 5 inferences, 10 executed tool calls and 50 seconds per message. Requests and LLM responses are validated at runtime, and failures map to safe, classified error responses.
 
-**Not implemented yet:** summarization, retries, features that use structured outputs, real game data (the MCP server uses a static sample catalogue), AI frameworks, persistence, memory, RAG, authentication and deployment. The remaining stages are listed in the [roadmap](#10-learning-and-implementation-roadmap).
+**Not implemented yet:** summarization, retries, features that use structured outputs, real game data (the MCP server uses a static sample catalogue), AI frameworks beyond the LangChain chat model that the Gemini provider uses, persistence, memory, RAG, authentication and deployment. The remaining stages are listed in the [roadmap](#10-learning-and-implementation-roadmap).
 
 ## 3. Learning objectives and philosophy
 
@@ -87,19 +87,19 @@ flowchart LR
         SVC -->|"addTurnUsage()"| USAGE["Cumulative ConversationUsage<br/>pure function, no service"]
         SVC -->|"messages + usage<br/>saved together"| STORE[("ConversationStore<br/>in-memory Map, frozen copies")]
         AGT <-->|"LlmRequest: selected context + deadline signal<br/>LlmResponse: text or tool calls + TokenUsage"| PORT["LlmProvider<br/>provider-independent interface"]
-        GEM["GeminiProvider<br/>Zod response validation<br/>maps to LlmResponse + TokenUsage"] -.->|implements| PORT
+        GEM["GeminiProvider<br/>maps to/from LangChain messages<br/>validates, maps to LlmResponse + TokenUsage"] -.->|implements| PORT
         SVC --> LOG["Usage log<br/>console.info, 8-char ID"]
         ROUTE -.->|"ZodError, HttpError, LlmError"| ERR["Central error handler<br/>safe JSON errors"]
     end
 
-    GEM -->|"HTTPS generateContent<br/>45s timeout"| GAPI["Google Gemini API"]
+    GEM -->|"LangChain ChatGoogle<br/>generateContent, 45s timeout, no retries"| GAPI["Google Gemini API"]
     MCPC -->|"stdio child process<br/>(optional)"| MCPS["game-mcp-server<br/>searchGames"]
 ```
 
 How to read it:
 
 - **One request:** the controller validates the body, then `ChatService` loads the conversation and guards it against concurrent requests (`409`). The `AgentExecutor` selects the turns that fit the input budget, sends only those to the `LlmProvider`, runs any requested tools and repeats until the model answers or a limit forces a final answer. Only after a successful reply does `ChatService` add the new turn to the **complete** stored history and save it with the updated `ConversationUsage` in one `update()`.
-- **Token usage** flows from Gemini's `usageMetadata` → `GeminiProvider` (validated, mapped to `TokenUsage`) → `AgentExecutor` (summed over the run's inferences) → `ChatService` → `addTurnUsage()` → `ConversationStore`. It is logged, never returned to the client.
+- **Token usage** flows from Gemini's `usageMetadata` → LangChain's `usage_metadata` → `GeminiProvider` (validated, mapped to `TokenUsage`) → `AgentExecutor` (summed over the run's inferences) → `ChatService` → `addTurnUsage()` → `ConversationStore`. It is logged, never returned to the client.
 - **Errors** from validation, the service or the provider are thrown and turned into safe JSON responses by the central error handler (the dotted arrow covers errors raised anywhere in the request).
 - **Composition root:** `index.ts` validates the environment, creates the `GeminiProvider`, the `ConversationStore` and the tool registry (local tools, plus the MCP server's tools when configured) once and injects them into `createApp()`. It is the only file that knows Gemini and the game MCP server are in use.
 - **MCP (optional):** external tools reach `game-mcp-server` through the MCP client over stdio; see [MCP integration](#mcp-integration).
@@ -199,22 +199,22 @@ The MCP server owns game-provider integration and tool input/output validation. 
 
 ## 6. Technology stack
 
-| Area                 | Choice / direction                                                                                              | Status                         |
-| -------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------ |
-| Runtime and language | Node.js (22.9+), TypeScript                                                                                     | In use                         |
-| HTTP API             | Express 5                                                                                                       | In use                         |
-| LLM                  | Google Gemini API (`generateContent`) via native `fetch`, behind a provider-independent `LlmProvider` interface | In use (provider replaceable)  |
-| Runtime validation   | Zod (environment configuration, request bodies and Gemini responses)                                            | In use                         |
-| CORS                 | `cors` middleware, origin from `CORS_ORIGIN`                                                                    | In use                         |
-| Quality              | ESLint, type-aware linting, Prettier, TypeScript                                                                | In use                         |
-| Testing              | Node's built-in `node:test`, run through `tsx`                                                                  | In use                         |
-| AI frameworks        | LangChain and LangGraph (TypeScript)                                                                            | Planned (Stages 9–10)          |
-| MCP                  | Official TypeScript MCP SDK v2 (`@modelcontextprotocol/server` and `/client`), stdio transport                  | In use (server and client)     |
-| Persistence          | PostgreSQL                                                                                                      | Proposed; finalize when needed |
-| Vector storage       | pgvector                                                                                                        | Proposed; finalize with RAG    |
-| Embeddings           | Provider/model to be selected separately                                                                        | Undecided                      |
-| Game data            | Real external game API                                                                                          | Planned (Stage 13)             |
-| Infrastructure       | Docker and GitHub Actions; deployment target undecided                                                          | Planned                        |
+| Area                 | Choice / direction                                                                                                        | Status                                                                  |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Runtime and language | Node.js (22.9+), TypeScript                                                                                               | In use                                                                  |
+| HTTP API             | Express 5                                                                                                                 | In use                                                                  |
+| LLM                  | Google Gemini API via LangChain `ChatGoogle` (`@langchain/google`), behind a provider-independent `LlmProvider` interface | In use (provider replaceable)                                           |
+| Runtime validation   | Zod (environment configuration, request bodies and Gemini responses)                                                      | In use                                                                  |
+| CORS                 | `cors` middleware, origin from `CORS_ORIGIN`                                                                              | In use                                                                  |
+| Quality              | ESLint, type-aware linting, Prettier, TypeScript                                                                          | In use                                                                  |
+| Testing              | Node's built-in `node:test`, run through `tsx`                                                                            | In use                                                                  |
+| AI frameworks        | LangChain and LangGraph (TypeScript)                                                                                      | LangChain chat model in use (Stage 9.2); the rest planned (Stages 9–10) |
+| MCP                  | Official TypeScript MCP SDK v2 (`@modelcontextprotocol/server` and `/client`), stdio transport                            | In use (server and client)                                              |
+| Persistence          | PostgreSQL                                                                                                                | Proposed; finalize when needed                                          |
+| Vector storage       | pgvector                                                                                                                  | Proposed; finalize with RAG                                             |
+| Embeddings           | Provider/model to be selected separately                                                                                  | Undecided                                                               |
+| Game data            | Real external game API                                                                                                    | Planned (Stage 13)                                                      |
+| Infrastructure       | Docker and GitHub Actions; deployment target undecided                                                                    | Planned                                                                 |
 
 Gemini is the current provider, not a permanent choice: features depend only on `LlmProvider`, so another provider can replace it by implementing that interface and changing one line in `index.ts`. Do not assume an AI coding-assistant subscription provides application API credits; application credentials and billing are separate. Keep provider credentials exclusively on the backend.
 
@@ -279,9 +279,8 @@ game-agent-backend/
 │   │   │       ├── structured-output.ts      # generateStructured(): JSON output validated with Zod
 │   │   │       ├── structured-output.test.ts
 │   │   │       └── gemini/
-│   │   │           ├── gemini.provider.ts       # createGeminiProvider(): LlmProvider
-│   │   │           ├── gemini.provider.test.ts
-│   │   │           └── gemini.schema.ts         # Gemini request types, Zod response schema
+│   │   │           ├── gemini.provider.ts       # createGeminiProvider(): LlmProvider on LangChain's ChatGoogle
+│   │   │           └── gemini.provider.test.ts
 │   │   ├── app.ts                # createApp(config): middleware, routes, error handling
 │   │   ├── app.test.ts           # HTTP tests for the API
 │   │   └── index.ts              # Composition root: config, tools, MCP, server, shutdown
@@ -323,8 +322,10 @@ Implemented: validated environment configuration, CORS, centralized error handli
 - **Current behavior.** One LLM request per user message, containing a fixed GameAgent system prompt, the **newest complete turns that fit the input budget** (see [Context engineering](#context-engineering)) and the new message, with `temperature: 1`, `maxOutputTokens: 1024`, a 45-second timeout covering the whole exchange, no retries and no streaming.
 - **Dependency inversion.** `features/chat` depends on the `LlmProvider` type only. Tests pass a fake provider.
 - **The provider is stateless.** `LlmProvider.generate()` receives the ordered messages to send on every call and knows nothing about conversation IDs or storage.
-- **Gemini responses are untrusted.** The provider checks the HTTP status, then validates the body with Zod (`safeParse`), takes the first candidate, requires `finishReason: STOP`, removes thought parts and rejects empty text. Token usage is mapped to the provider-independent `TokenUsage` (see [Token accounting](#token-accounting)); `modelVersion` falls back to the configured model.
-- **Failures** become an `LlmError` carrying only sanitized diagnostics (kind, upstream status, retryable flag, provider reason code). Raw provider messages and response bodies are never stored, logged or returned.
+- **LangChain underneath (Stage 9.2).** The provider uses LangChain's `ChatGoogle` (`@langchain/google`) for the HTTP call, the Gemini request format and response parsing. It maps our messages to `SystemMessage`, `HumanMessage`, `AIMessage` and `ToolMessage`, and the returned `AIMessage` back to `LlmResponse`. LangChain stays inside `gemini.provider.ts`: no LangChain type reaches the domain types, the agent, the conversation store or the HTTP layer. `@langchain/google` replaces `@langchain/google-genai`, which LangChain is deprecating.
+- **No hidden retries, our timeout.** LangChain retries up to 6 times by default; the provider sets `maxRetries: 0`, so one inference is exactly one Gemini request. Streaming is off. The 45-second timeout and the caller's deadline are passed as one abort signal, and an already-expired signal stops the call before anything is sent.
+- **Gemini responses are untrusted.** LangChain does not validate the values it passes through, so the provider validates what it reads from the `AIMessage` with Zod (`safeParse`), requires `finishReason: STOP` (LangChain returns `MAX_TOKENS` and `SAFETY` answers as successes), keeps only text blocks (thinking is a separate `reasoning` block and is dropped) and rejects empty text. Token usage is mapped to the provider-independent `TokenUsage` (see [Token accounting](#token-accounting)); the model version falls back to the configured model.
+- **Failures** become an `LlmError` carrying only sanitized diagnostics (kind, upstream status, retryable flag, provider reason code). LangChain's Google error classes are not exported, so they are recognized by their public fields (`statusCode`, `blockReason`, the error name). Their messages can quote the response body, so they are never kept: raw provider messages and response bodies are never stored, logged or returned.
 
 ### Structured output
 
@@ -358,7 +359,7 @@ Tool calls are run by the agent loop (see [Agent loop](#agent-loop)). Tool calls
 
 **`calculate`** adds, subtracts, multiplies or divides a list of 2–100 numbers, left to right, rejecting division by zero and non-finite values. Its description allows numbers given by the user, retrieved from external sources or determined by the model, and asks the model not to present estimates as verified facts.
 
-**Gemini.** Tools are sent as `functionDeclarations` with `parametersJsonSchema`, and the choice as `toolConfig.functionCallingConfig.mode` (`auto → AUTO`, `required → ANY`, `none → NONE`). The model's tool-call turn is sent back unchanged (kept as opaque `providerState`), so thought signatures, call ids, part order and unknown fields are preserved; only JSON key order may differ. All results go in one `user` content, in call order; a result carries the call's `id` only if Gemini sent one. Function-call turns without text are valid.
+**Gemini.** Tools are passed to LangChain as native Gemini `functionDeclarations` with `parametersJsonSchema`, so their JSON Schemas (including MCP ones) reach Gemini unchanged; LangChain maps the choice to Gemini's mode (`auto → AUTO`, `required → ANY`, `none → NONE`). The model's tool-call turn is sent back unchanged: the LangChain `AIMessage` is kept as opaque `providerState`, so thought signatures, call ids and part order are preserved. In `parts`, text comes before the tool calls. Each result becomes a `ToolMessage` linked to its call by id; Gemini receives it as `{ result: "<JSON string>" }`, all results of a turn in one content, in call order. When Gemini omits a call id, LangChain generates one (`lc-tool-call-…`) and never sends it back. Function-call turns without text are valid.
 
 **Budget.** The tool definitions, tool calls and results count as mandatory context, estimated from their serialized JSON (including provider state, so on the high side). See [Agent loop](#agent-loop) for what happens when they no longer fit.
 
@@ -556,9 +557,10 @@ The effective budget is `Math.floor(inputTokenBudget * (1 - safetyMargin))`: 737
 
 Observational token accounting, added in Stage 4C. It records the usage the provider reports. It is not billing data and does not affect behavior: context selection uses local estimates, not these counts.
 
-- **Per inference.** `LlmResponse.usage` is an optional `TokenUsage` (`inputTokens`, `outputTokens`, `totalTokens`). The Gemini provider maps `promptTokenCount → inputTokens`, `candidatesTokenCount → outputTokens` and `totalTokenCount → totalTokens`. No Gemini field names leave `integrations/llm/gemini`.
+- **Per inference.** `LlmResponse.usage` is an optional `TokenUsage` (`inputTokens`, `outputTokens`, `totalTokens`). The Gemini provider reads LangChain's `usage_metadata` and keeps Gemini's meanings: `input_tokens` (= `promptTokenCount`) → `inputTokens`, `output_tokens − output_token_details.reasoning` (= `candidatesTokenCount`; LangChain's `output_tokens` also includes thinking tokens) → `outputTokens`, and `total_tokens` (= `totalTokenCount`) → `totalTokens`. No Gemini or LangChain field names leave `integrations/llm/gemini`.
 - **The provider's total is kept as reported.** It is never computed as `inputTokens + outputTokens`: Gemini's total also includes other categories, such as thinking tokens (`thoughtsTokenCount`), so it can be larger.
-- **Unknown is not zero.** Each count must be a non-negative integer. If `usageMetadata` is missing, or any of the three counts is missing or invalid, usage is `undefined` (unknown). Invalid usage never rejects an otherwise valid answer; the answer content itself is still validated strictly.
+- **Unknown is not zero.** Each count must be a non-negative integer, otherwise usage is `undefined` (unknown). LangChain reports a missing `usageMetadata` as zeros; a real inference always uses tokens, so a total of `0` also means unknown. Invalid usage never rejects an otherwise valid answer; the answer content itself is still validated strictly.
+- **LangChain limitations (accepted in Stage 9.2).** LangChain fills each missing count with `0` and does not expose Gemini's raw counts, so a single missing count (for example only `candidatesTokenCount`) can no longer be detected and is counted as `0`. A blocked prompt (`blockReason`) or a response without candidates is thrown by LangChain before usage is read, so its usage is unknown.
 - **Per conversation.** Each conversation stores a frozen `ConversationUsage`: the summed `inputTokens`, `outputTokens` and `totalTokens` of turns that reported usage, plus `reportedTurns` and `unreportedTurns`. When `unreportedTurns > 0`, the totals are known to be incomplete. `addTurnUsage()` is a pure function; there is no token service.
 - **Counted exactly once, only for saved turns.** A turn's usage is added in the same `update()` that saves the turn, after a successful reply and under the per-conversation in-flight guard. Failed calls, `409` rejections and failed first messages add nothing. The totals therefore describe **reported usage of successfully saved turns**, not actual billable consumption: a request that fails after Gemini processed it (for example `MAX_TOKENS` or a timeout) may still be billed but is not counted. When Gemini answered but the answer was rejected (`incomplete`, `empty`, `invalid_json`, `schema_mismatch`), the reported usage is kept on `LlmError.inference` and written to the error log, but not added to the totals. After a timeout or network failure, the usage is unknown.
 - **Not in the API.** Usage is not part of the `/api/chat` response.
@@ -679,11 +681,11 @@ Stages 8–15 were reordered and renumbered after Stage 7 and again in Stage 8. 
 
 ### Phase IV — External Tools and Frameworks
 
-| Stage | Name                         | Status    |
-| ----- | ---------------------------- | --------- |
-| 8     | Model Context Protocol (MCP) | Completed |
-| 9     | LangChain                    | Next      |
-| 10    | LangGraph                    | Planned   |
+| Stage | Name                         | Status      |
+| ----- | ---------------------------- | ----------- |
+| 8     | Model Context Protocol (MCP) | Completed   |
+| 9     | LangChain                    | In progress |
+| 10    | LangGraph                    | Planned     |
 
 LangChain and LangGraph come after the fundamentals were implemented manually, to reduce custom implementation complexity.
 
@@ -695,6 +697,7 @@ LangChain and LangGraph come after the fundamentals were implemented manually, t
 - **9 — LangChain.**
   - Learning objectives: model, message, tool and structured output abstractions, and how they map to the manual implementation.
   - Minimum deliverable: selected custom components replaced by LangChain where that reduces complexity, with the public API unchanged.
+  - Progress: 9.1 (fundamentals) completed; 9.2 (Chat Models and Messages: the Gemini provider on LangChain's `ChatGoogle` instead of manual REST, behind the unchanged `LlmProvider`; limitations under [Token accounting](#token-accounting)) completed; next: 9.3 (Structured Output). The manual implementation is preserved under the Git tag `v0.1.0-manual`.
 - **10 — LangGraph.**
   - Learning objectives: graphs, nodes, edges, state, checkpoints and execution control.
   - Minimum deliverable: the agent loop on LangGraph, compared with the manual `AgentExecutor` (limits, deadline, token accounting).
