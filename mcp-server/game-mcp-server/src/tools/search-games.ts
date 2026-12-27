@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import type { Game } from '../data/games.js'
-import { GAMES } from '../data/games.js'
+import { GAMES, GENRES } from '../data/games.js'
 
 // Independent of MCP: the schemas and the search work without the SDK, so the
 // server only has to register them.
@@ -10,7 +10,12 @@ export const SEARCH_GAMES_DESCRIPTION =
 
 export const searchGamesInputSchema = z.object({
     // Trimmed before the length check, so whitespace-only input is rejected.
-    genre: z.string().trim().min(1).describe('Genre to search for, e.g. "RPG". Case-insensitive.'),
+    // Matching is exact, so the model is told which genres exist.
+    genre: z
+        .string()
+        .trim()
+        .min(1)
+        .describe(`Genre to search for. Case-insensitive. One of: ${GENRES.join(', ')}.`),
     limit: z.int().min(1).max(10).describe('Maximum number of games to return, from 1 to 10.'),
 })
 

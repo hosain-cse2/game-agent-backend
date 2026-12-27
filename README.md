@@ -451,7 +451,7 @@ The second call used the first call's result. The final answer, checked manually
 
 ### MCP server
 
-Added in Stage 8. `mcp-server/game-mcp-server/` is an independent Node.js project with its own dependencies, configuration, tests and README. It uses the official TypeScript MCP SDK v2 (`@modelcontextprotocol/server`) over **stdio**, and exposes one tool, `searchGames`: it searches a static six-game catalogue by genre (case-insensitive, `limit` 1–10) and returns `structuredContent` plus the same result as text. The prices are sample values for learning, not real prices. Unit and integration tests run with Vitest; the integration tests use the SDK's own client.
+Added in Stage 8. `mcp-server/game-mcp-server/` is an independent Node.js project with its own dependencies, configuration, tests and README. It uses the official TypeScript MCP SDK v2 (`@modelcontextprotocol/server`) over **stdio**, and exposes one tool, `searchGames`: it searches a static sample catalogue of 300 games in 20 genres by genre (case-insensitive, `limit` 1–10) and returns `structuredContent` plus the same result as text. The prices are sample values for learning, not real prices. Unit and integration tests run with Vitest; the integration tests use the SDK's own client.
 
 GameAgent connects to it when `GAME_MCP_SERVER_PATH` is set (see [MCP integration](#mcp-integration)). See the [server's README](mcp-server/game-mcp-server/README.md) for schemas, commands and MCP Inspector instructions.
 
