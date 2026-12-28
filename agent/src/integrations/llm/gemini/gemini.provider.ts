@@ -114,9 +114,6 @@ const toCallOptions = (request: LlmRequest, signal: AbortSignal) => ({
             ],
             tool_choice: request.toolChoice,
         }),
-    // A JSON Schema here becomes Gemini's responseFormat (APPLICATION_JSON).
-    // Free-form text is Gemini's default, so it needs no configuration.
-    ...(request.outputFormat?.type === 'json' && { responseFormat: request.outputFormat.schema }),
 })
 
 // ---- Response mapping: LangChain AIMessage → provider-independent ----

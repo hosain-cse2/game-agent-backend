@@ -163,40 +163,6 @@ describe('createGeminiProvider', () => {
         })
     })
 
-    describe('output format', () => {
-        const sentConfig = async (t: TestContext, outputFormat: LlmRequest['outputFormat']) => {
-            const fetchMock = mockFetch(t, jsonResponse(successBody))
-            await createGeminiProvider({ apiKey: API_KEY, model: MODEL }).generate({
-                ...REQUEST,
-                outputFormat,
-            })
-            return ((await getSentRequest(fetchMock)).body as { generationConfig: unknown })
-                .generationConfig
-        }
-
-        it('sends the schema unmodified as responseFormat, keeping the other settings', async (t) => {
-            const schema = {
-                type: 'object',
-                properties: { query: { type: 'string' } },
-                required: ['query'],
-            }
-            assert.deepEqual(await sentConfig(t, { type: 'json', schema }), {
-                temperature: 1,
-                maxOutputTokens: 1024,
-                candidateCount: 1,
-                responseFormat: { text: { mimeType: 'APPLICATION_JSON', schema } },
-            })
-        })
-
-        it('sends no responseFormat for explicit free-form text', async (t) => {
-            assert.deepEqual(await sentConfig(t, { type: 'text' }), {
-                temperature: 1,
-                maxOutputTokens: 1024,
-                candidateCount: 1,
-            })
-        })
-    })
-
     describe('tool calling', () => {
         const provider = () => createGeminiProvider({ apiKey: API_KEY, model: MODEL })
         const TOOL = {

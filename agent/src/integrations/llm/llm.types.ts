@@ -15,10 +15,6 @@ export type JsonValue =
 // library a caller uses to define its schemas.
 export type JsonSchema = Readonly<Record<string, unknown>>
 
-// The form the answer should take.
-export type LlmOutputFormat =
-    { readonly type: 'text' } | { readonly type: 'json'; readonly schema: JsonSchema }
-
 // ---- Tool calling ----
 
 // A tool the model may ask the application to run. The provider never runs it.
@@ -94,9 +90,6 @@ export type LlmRequest = {
     messages: readonly LlmInferenceMessage[]
     temperature?: number
     maxOutputTokens?: number
-    // Defaults to free-form text. With 'json', LlmResponse.text is still the raw,
-    // unvalidated text: use generateStructured() to get parsed, validated data.
-    outputFormat?: LlmOutputFormat
     // No tools are offered when omitted or empty.
     tools?: readonly LlmToolDefinition[]
     // Defaults to the provider's default ('auto' for Gemini). Ignored without tools.

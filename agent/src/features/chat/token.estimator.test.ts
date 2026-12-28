@@ -6,7 +6,6 @@ import {
     estimateInferenceMessageTokens,
     estimateToolDefinitionsTokens,
     estimateMessageTokens,
-    estimateOutputFormatTokens,
     estimateTextTokens,
 } from './token.estimator'
 
@@ -55,15 +54,6 @@ describe('token estimator', () => {
             estimateTextTokens('ab', { charactersPerToken: 0.5, messageOverheadTokens: 10 }),
             14,
         )
-    })
-
-    it('estimates a JSON output schema from its serialized form', () => {
-        const schema = { type: 'object' } // {"type":"object"} = 17 chars
-        assert.equal(estimateOutputFormatTokens({ type: 'json', schema }, config), 6 + 4)
-    })
-
-    it('adds nothing for free-form text output', () => {
-        assert.equal(estimateOutputFormatTokens({ type: 'text' }, config), 0)
     })
 
     it('estimates tool definitions together, and nothing without tools', () => {
