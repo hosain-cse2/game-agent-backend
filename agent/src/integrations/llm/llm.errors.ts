@@ -9,9 +9,6 @@ export type LlmErrorKind =
     | 'invalid_response' // body was not JSON or did not match the expected schema
     | 'incomplete' // generation did not finish normally (e.g. MAX_TOKENS, SAFETY)
     | 'empty' // generation finished but contained no text
-    // Structured output only, raised by generateStructured() after a successful call:
-    | 'invalid_json' // the answer was not valid JSON
-    | 'schema_mismatch' // the answer was JSON but did not match the caller's schema
     // Agent loop only: the tool calls and results so far no longer fit the input budget.
     | 'context_limit'
 
@@ -28,7 +25,7 @@ type LlmErrorOptions = {
     // enum value, so free-form provider text can never end up in logs.
     reason?: string
     // Set when the provider answered but the answer was rejected ('incomplete',
-    // 'empty', 'invalid_json', 'schema_mismatch'). Its usage may still be undefined.
+    // 'empty'). Its usage may still be undefined.
     inference?: InferenceMetadata
 }
 

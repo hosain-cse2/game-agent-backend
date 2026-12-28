@@ -434,7 +434,7 @@ describe('API', () => {
             it(`logs ${usage ? 'the' : 'unreported'} usage when an answer was generated but unusable`, async (t) => {
                 const logged = t.mock.method(console, 'error', () => {})
                 nextResult = new LlmError({
-                    kind: 'schema_mismatch',
+                    kind: 'empty',
                     retryable: false,
                     inference: { model: 'fake-model', usage },
                 })
@@ -446,7 +446,7 @@ describe('API', () => {
                 assert.deepEqual(logged.mock.calls[0].arguments, [
                     'LLM request failed',
                     {
-                        kind: 'schema_mismatch',
+                        kind: 'empty',
                         upstreamStatus: undefined,
                         retryable: false,
                         reason: undefined,

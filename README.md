@@ -2,7 +2,7 @@
 
 > A learning-first agentic AI backend for intelligent game discovery and personalized gaming assistance.
 
-**Status:** Stage 8 (MCP) completed; Stage 9 (LangChain) in progress: 9.2 completed, next 9.3 (Structured Output); Stage 5 in progress — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP server | **Language:** TypeScript
+**Status:** Stage 8 (MCP) completed; Stage 9 (LangChain) in progress: 9.2 and 9.3 completed, next 9.4 (LangChain Tool Calling) — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP server | **Language:** TypeScript
 
 ## 1. Project vision
 
@@ -14,24 +14,24 @@ The initial target is a small end-to-end prototype within one week of focused le
 
 ## 2. Project status
 
-| Stage | Name                          | Status                                                     |
-| ----- | ----------------------------- | ---------------------------------------------------------- |
-| 1     | Project Foundation            | Completed                                                  |
-| 2A    | Backend Chat API              | Completed                                                  |
-| 2B    | Frontend Integration          | Completed                                                  |
-| 3     | Direct LLM Integration        | Completed                                                  |
-| 4A    | Multi-turn LLM Communication  | Completed                                                  |
-| 4B    | Conversation State Management | Completed (in-memory)                                      |
-| 4C    | Tokens and Token Accounting   | Completed                                                  |
-| 4D    | Context Engineering           | Completed                                                  |
-| 5     | Structured Outputs            | **In progress** (reusable support; no feature uses it yet) |
-| 6     | Native Tool Calling           | Completed                                                  |
-| 7     | Agent Loop                    | Completed                                                  |
-| 8     | Model Context Protocol (MCP)  | Completed                                                  |
+| Stage | Name                          | Status                                                    |
+| ----- | ----------------------------- | --------------------------------------------------------- |
+| 1     | Project Foundation            | Completed                                                 |
+| 2A    | Backend Chat API              | Completed                                                 |
+| 2B    | Frontend Integration          | Completed                                                 |
+| 3     | Direct LLM Integration        | Completed                                                 |
+| 4A    | Multi-turn LLM Communication  | Completed                                                 |
+| 4B    | Conversation State Management | Completed (in-memory)                                     |
+| 4C    | Tokens and Token Accounting   | Completed                                                 |
+| 4D    | Context Engineering           | Completed                                                 |
+| 5     | Structured Outputs            | Completed (learning; production use deferred to Stage 13) |
+| 6     | Native Tool Calling           | Completed                                                 |
+| 7     | Agent Loop                    | Completed                                                 |
+| 8     | Model Context Protocol (MCP)  | Completed                                                 |
 
 **Implemented today:** a React chat UI (separate repository) talks to `POST /api/chat`, which answers multi-turn conversations with Gemini through a provider-independent `LlmProvider`. Conversation history and cumulative token usage are server-owned and kept **in memory**; each request sends only the newest complete turns that fit an estimated input token budget. The model can call a local tool (`calculate`) and, when `GAME_MCP_SERVER_PATH` is set, the tools of the standalone MCP server (`searchGames`) inside a bounded agent loop: up to 5 inferences, 10 executed tool calls and 50 seconds per message. Requests and LLM responses are validated at runtime, and failures map to safe, classified error responses.
 
-**Not implemented yet:** summarization, retries, features that use structured outputs, real game data (the MCP server uses a static sample catalogue), AI frameworks beyond the LangChain chat model that the Gemini provider uses, persistence, memory, RAG, authentication and deployment. The remaining stages are listed in the [roadmap](#10-learning-and-implementation-roadmap).
+**Not implemented yet:** summarization, retries, structured output (removed as unused in Stage 9.3; planned for Stage 13), real game data (the MCP server uses a static sample catalogue), AI frameworks beyond the LangChain chat model that the Gemini provider uses, persistence, memory, RAG, authentication and deployment. The remaining stages are listed in the [roadmap](#10-learning-and-implementation-roadmap).
 
 ## 3. Learning objectives and philosophy
 
@@ -276,8 +276,6 @@ game-agent-backend/
 │   │   │   └── llm/
 │   │   │       ├── llm.types.ts        # Provider-independent contracts (LlmProvider, TokenUsage, ...)
 │   │   │       ├── llm.errors.ts       # LlmError: sanitized, classified LLM failures
-│   │   │       ├── structured-output.ts      # generateStructured(): JSON output validated with Zod
-│   │   │       ├── structured-output.test.ts
 │   │   │       └── gemini/
 │   │   │           ├── gemini.provider.ts       # createGeminiProvider(): LlmProvider on LangChain's ChatGoogle
 │   │   │           └── gemini.provider.test.ts
@@ -329,13 +327,11 @@ Implemented: validated environment configuration, CORS, centralized error handli
 
 ### Structured output
 
-Reusable support added in Stage 5. `POST /api/chat` still uses free-form text; no feature requests structured output yet.
+Not part of the application. Structured output means that the model's final answer must match a predefined schema. It is different from tool argument schemas, structured tool results (MCP `structuredContent`) and the HTTP request schema, which are all in use.
 
-- **Contract.** `LlmRequest.outputFormat` is optional: `{ type: 'text' }` (the default) or `{ type: 'json', schema }`, where `schema` is plain JSON Schema. The Gemini provider maps it to `generationConfig.responseFormat`.
-- **`generateStructured(llm, request, schema)`** converts a Zod schema to JSON Schema, makes one call, parses the answer, validates it with the same schema and returns typed `data` with the model and usage.
-- **Failures.** Output that is not JSON (`invalid_json`) or does not match (`schema_mismatch`) becomes an `LlmError`, mapped to `502`. It carries the model and reported usage, which are logged, but never the output. The same applies to answers the provider rejects, such as `MAX_TOKENS` (see [Token accounting](#token-accounting)). A schema that cannot be converted is a bug in our code: it fails before any call. Nothing is retried.
-- **Budget is the caller's responsibility.** `generateStructured()` does not check it. Before calling it, pass `toJsonOutputFormat(schema)` to `selectContext()` as `outputFormat` and handle `fits: false`. The schema, the same one that is sent, is then reserved once, before any history is selected.
-- **Schema limits.** Gemini supports a subset of JSON Schema. String lengths, patterns, `const` (`z.literal()`) and exclusive bounds (`.positive()`) are not on its documented list, and refinements are never part of the JSON Schema. Zod still enforces them afterwards, so describe such rules in the prompt too. Types such as `z.date()` cannot be converted.
+- **Stage 5 (learning).** A manual implementation was built, tested and validated against the live Gemini API: `LlmRequest.outputFormat` mapped to Gemini's `responseFormat`, `generateStructured()` with Zod validation, the `invalid_json` and `schema_mismatch` errors, and the schema reserved in context selection. No feature ever used it.
+- **Stage 9.3 (cleanup).** An investigation found no production caller, so the unused implementation was removed instead of being migrated to LangChain. It remains available in Git history, including the tag `v0.1.0-manual`.
+- **Stage 13 (planned).** Structured output returns with a real feature, using LangChain's `withStructuredOutput()` (see the [roadmap](#10-learning-and-implementation-roadmap)).
 
 ### Tool calling
 
@@ -516,23 +512,23 @@ Added in Stage 4D. The LLM is stateless, so history must be resent with every re
 
 **Conversation state and inference context are separate:**
 
-| Concept            | What it is                                                         | Bounded?                     |
-| ------------------ | ------------------------------------------------------------------ | ---------------------------- |
-| Conversation state | The complete history in `ConversationStore`                        | No: never trimmed            |
-| Inference context  | System prompt + selected turns + current message, for one LLM call | Yes: by the effective budget |
+| Concept            | What it is                                                                                                               | Bounded?                     |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------ | ---------------------------- |
+| Conversation state | The complete history in `ConversationStore`                                                                              | No: never trimmed            |
+| Inference context  | System prompt + tool definitions + selected turns + current message + the run's tool calls and results, for one LLM call | Yes: by the effective budget |
 
 New history is always built from the complete stored history, never from the selected context, so trimming what is sent never deletes anything.
 
 **Selection** (`selectContext()`, a pure function):
 
-1. Estimate the mandatory context: the system prompt (counted once), the current user message and, for structured output, the JSON Schema. If it exceeds the effective budget, the request fails with `400` before any LLM call. Exactly equal is valid.
+1. Estimate the mandatory context: the system prompt (counted once), the current user message, the tool definitions offered and the current run's tool calls and results (the continuation). If it exceeds the effective budget, nothing is sent: before any tool call the request fails with `400`; once the run has tool calls and results, it fails with `context_limit` (see [Context overflow mid-loop](#agent-loop)). Exactly equal is valid.
 2. Walk back through the stored turns, newest first, adding each complete user + assistant turn whose whole estimate fits.
 3. Stop at the first turn that does not fit. It is never skipped to include older turns, so the model never sees a gap.
 4. Return the selected messages in chronological order with the estimated tokens and the included and excluded turn counts.
 
 Messages are never truncated and turns are never split. If even the newest turn is too large, only the mandatory context is sent. Stored history that does not consist of complete turns is a bug and fails with `500`.
 
-**Estimation** (`token.estimator.ts`) is local and approximate: `Math.ceil(content.length / charactersPerToken) + messageOverheadTokens` per message, where `length` counts UTF-16 code units. There is no tokenizer dependency and no `countTokens` request.
+**Estimation** (`token.estimator.ts`) is local and approximate: `Math.ceil(content.length / charactersPerToken) + messageOverheadTokens` per message, where `length` counts UTF-16 code units. Tool definitions (together, as one piece of text) and tool-call and tool-result messages are estimated the same way from their serialized JSON, which errs on the high side. There is no tokenizer dependency and no `countTokens` request.
 
 **Configuration** (`DEFAULT_CONTEXT_CONFIG` in `context.config.ts`):
 
@@ -562,7 +558,7 @@ Observational token accounting, added in Stage 4C. It records the usage the prov
 - **Unknown is not zero.** Each count must be a non-negative integer, otherwise usage is `undefined` (unknown). LangChain reports a missing `usageMetadata` as zeros; a real inference always uses tokens, so a total of `0` also means unknown. Invalid usage never rejects an otherwise valid answer; the answer content itself is still validated strictly.
 - **LangChain limitations (accepted in Stage 9.2).** LangChain fills each missing count with `0` and does not expose Gemini's raw counts, so a single missing count (for example only `candidatesTokenCount`) can no longer be detected and is counted as `0`. A blocked prompt (`blockReason`) or a response without candidates is thrown by LangChain before usage is read, so its usage is unknown.
 - **Per conversation.** Each conversation stores a frozen `ConversationUsage`: the summed `inputTokens`, `outputTokens` and `totalTokens` of turns that reported usage, plus `reportedTurns` and `unreportedTurns`. When `unreportedTurns > 0`, the totals are known to be incomplete. `addTurnUsage()` is a pure function; there is no token service.
-- **Counted exactly once, only for saved turns.** A turn's usage is added in the same `update()` that saves the turn, after a successful reply and under the per-conversation in-flight guard. Failed calls, `409` rejections and failed first messages add nothing. The totals therefore describe **reported usage of successfully saved turns**, not actual billable consumption: a request that fails after Gemini processed it (for example `MAX_TOKENS` or a timeout) may still be billed but is not counted. When Gemini answered but the answer was rejected (`incomplete`, `empty`, `invalid_json`, `schema_mismatch`), the reported usage is kept on `LlmError.inference` and written to the error log, but not added to the totals. After a timeout or network failure, the usage is unknown.
+- **Counted exactly once, only for saved turns.** A turn's usage is added in the same `update()` that saves the turn, after a successful reply and under the per-conversation in-flight guard. Failed calls, `409` rejections and failed first messages add nothing. The totals therefore describe **reported usage of successfully saved turns**, not actual billable consumption: a request that fails after Gemini processed it (for example `MAX_TOKENS` or a timeout) may still be billed but is not counted. When Gemini answered but the answer was rejected (`incomplete`, `empty`), the reported usage is kept on `LlmError.inference` and written to the error log, but not added to the totals. After a timeout or network failure, the usage is unknown.
 - **Not in the API.** Usage is not part of the `/api/chat` response.
 - **Logging.** After each saved turn the service logs one `console.info('LLM usage', { conversationId, model, turn, conversation, context })` line, where `turn` is the turn's `TokenUsage` or `'unreported'`, `conversation` is the cumulative usage and `context` compares estimated with actual input tokens and gives the budgets and the included and excluded turn counts. It contains no message content and no keys, and only the first 8 characters of the conversation ID: enough to match log lines, while the full ID (which lets anyone continue the conversation) never reaches the logs. A logging failure is ignored, so it can never turn a saved turn into an error response.
 
@@ -594,15 +590,15 @@ The LLM is a probabilistic component. Never assume that valid-looking model outp
 
 ### Inference reliability: implemented vs. planned
 
-| Mechanism                                                                                        | Status                |
-| ------------------------------------------------------------------------------------------------ | --------------------- |
-| 45-second timeout covering connect, wait and body read                                           | Implemented (Stage 3) |
-| Failure classification (`timeout`, `network`, `http`, `invalid_response`, `incomplete`, `empty`) | Implemented (Stage 3) |
-| Transient vs. permanent flag (`retryable`) and mapping to `503`/`504` vs. `502`                  | Implemented (Stage 3) |
-| Strict response validation; incomplete or empty answers rejected, never shown truncated          | Implemented (Stage 3) |
-| Structured output validation (`invalid_json`, `schema_mismatch`), keeping the reported usage | Implemented (Stage 5) |
-| Bounded retries with backoff for transient failures                                              | Planned (Stage 4E)    |
-| Fallback strategies (for example another model or a graceful degraded answer)                    | Planned (Stage 4E)    |
+| Mechanism                                                                                        | Status                                              |
+| ------------------------------------------------------------------------------------------------ | --------------------------------------------------- |
+| 45-second timeout covering connect, wait and body read                                           | Implemented (Stage 3)                               |
+| Failure classification (`timeout`, `network`, `http`, `invalid_response`, `incomplete`, `empty`) | Implemented (Stage 3)                               |
+| Transient vs. permanent flag (`retryable`) and mapping to `503`/`504` vs. `502`                  | Implemented (Stage 3)                               |
+| Strict response validation; incomplete or empty answers rejected, never shown truncated          | Implemented (Stage 3)                               |
+| Structured output validation (`invalid_json`, `schema_mismatch`), keeping the reported usage     | Removed in Stage 9.3 (unused); planned for Stage 13 |
+| Bounded retries with backoff for transient failures                                              | Planned (Stage 4E)                                  |
+| Fallback strategies (for example another model or a graceful degraded answer)                    | Planned (Stage 4E)                                  |
 
 ### Future considerations (documented, not implemented)
 
@@ -659,17 +655,17 @@ Stages 8–15 were reordered and renumbered after Stage 7 and again in Stage 8. 
 
 ### Phase III — From Chatbot to AI Agent
 
-| Stage | Name                                            | Status  |
-| ----- | ----------------------------------------------- | ------- |
-| 5     | Structured Outputs and Deterministic Validation | In progress |
-| 6     | Manual Tool Calling                             | Completed   |
-| 7     | Agent Loop and Orchestration                    | Completed   |
+| Stage | Name                                            | Status               |
+| ----- | ----------------------------------------------- | -------------------- |
+| 5     | Structured Outputs and Deterministic Validation | Completed (learning) |
+| 6     | Manual Tool Calling                             | Completed            |
+| 7     | Agent Loop and Orchestration                    | Completed            |
 
 - **5 — Structured Outputs and Deterministic Validation.**
   - Learning objectives: probabilistic vs. deterministic behavior; structured outputs; JSON schemas; constrained generation; runtime schema validation; deterministic business rules; invalid-output recovery; error handling and bounded re-prompting.
   - Minimum deliverable: one structured response validated at runtime, with a bounded recovery path for invalid output.
-  - Delivered: reusable structured output support: `outputFormat` mapped to Gemini's `responseFormat`, `generateStructured()` with Zod validation, `invalid_json` and `schema_mismatch` errors, and schema tokens reserved in context selection, tested with a fake provider (see [Structured output](#structured-output)).
-  - Missing: (1) a bounded recovery path: invalid output fails with `502` and is never re-prompted; (2) a structured response used by a feature: `POST /api/chat` still returns free-form text, and structured output has not been checked against the live Gemini API.
+  - Delivered (learning): a manual structured output implementation: `outputFormat` mapped to Gemini's `responseFormat`, `generateStructured()` with Zod validation, `invalid_json` and `schema_mismatch` errors, and schema tokens reserved in context selection. Tested with a fake provider and validated against the live Gemini API.
+  - Not delivered: it was never used by a production feature, and there is no bounded recovery path for invalid output. The unused implementation was removed in Stage 9.3; it remains in Git history, including `v0.1.0-manual`. Production integration is deferred to Stage 13 (see [Structured output](#structured-output)).
 - **6 — Manual Tool Calling.**
   - Learning objectives: tool definitions, tool registry, tool selection, tool argument validation, deterministic tool execution, returning tool results to the LLM.
   - Minimum deliverable: a small allowlisted registry with one or two validated tools and one tool round trip.
@@ -697,7 +693,7 @@ LangChain and LangGraph come after the fundamentals were implemented manually, t
 - **9 — LangChain.**
   - Learning objectives: model, message, tool and structured output abstractions, and how they map to the manual implementation.
   - Minimum deliverable: selected custom components replaced by LangChain where that reduces complexity, with the public API unchanged.
-  - Progress: 9.1 (fundamentals) completed; 9.2 (Chat Models and Messages: the Gemini provider on LangChain's `ChatGoogle` instead of manual REST, behind the unchanged `LlmProvider`; limitations under [Token accounting](#token-accounting)) completed; next: 9.3 (Structured Output). The manual implementation is preserved under the Git tag `v0.1.0-manual`.
+  - Progress: 9.1 (fundamentals) completed; 9.2 (Chat Models and Messages: the Gemini provider on LangChain's `ChatGoogle` instead of manual REST, behind the unchanged `LlmProvider`; limitations under [Token accounting](#token-accounting)) completed; 9.3 (Structured Output cleanup: concepts and LangChain's `withStructuredOutput()` studied; the investigation found no production caller, so the unused manual implementation was removed; no experiment or migration is needed now) completed; next: 9.4 (LangChain Tool Calling). The manual implementation is preserved under the Git tag `v0.1.0-manual`.
 - **10 — LangGraph.**
   - Learning objectives: graphs, nodes, edges, state, checkpoints and execution control.
   - Minimum deliverable: the agent loop on LangGraph, compared with the manual `AgentExecutor` (limits, deadline, token accounting).
@@ -720,6 +716,7 @@ LangChain and LangGraph come after the fundamentals were implemented manually, t
 - **13 — Advanced Agent Architecture.**
   - Learning objectives: combining tools, conversation history, memory and RAG; more advanced orchestration patterns only where justified.
   - Minimum deliverable: personalized game recommendations as structured responses, validated response blocks and game cards in the conversational UI, based on real external game data integrated through the MCP server (replacing the static sample catalogue; the provider is not selected yet).
+  - Planned: structured output with LangChain's `withStructuredOutput()`, introduced for this feature: answers that combine free-text explanations with structured game recommendations, game cards and validated response blocks, rendered by the frontend. The architecture and schemas are not decided yet.
 
 ### Phase VI — Reliability and Production
 

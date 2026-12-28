@@ -1,7 +1,6 @@
 import type {
     LlmInferenceMessage,
     LlmMessage,
-    LlmOutputFormat,
     LlmToolDefinition,
 } from '../../integrations/llm/llm.types'
 import type { ContextConfig } from './context.config'
@@ -9,7 +8,6 @@ import { calculateEffectiveInputBudget } from './context.config'
 import {
     estimateInferenceMessageTokens,
     estimateMessageTokens,
-    estimateOutputFormatTokens,
     estimateTextTokens,
     estimateToolDefinitionsTokens,
 } from './token.estimator'
@@ -20,8 +18,6 @@ export type ContextSelectionInput = {
     // Sent separately by the provider, but counted against the same budget.
     readonly systemPrompt?: string
     readonly userMessage: LlmMessage
-    // Pass the format the request will use, so its schema is reserved in the budget.
-    readonly outputFormat?: LlmOutputFormat
     // The tools offered in this request; their definitions count against the budget.
     readonly tools?: readonly LlmToolDefinition[]
     // Messages that follow the current user message in this interaction: the
@@ -78,7 +74,6 @@ export const selectContext = ({
     history,
     systemPrompt,
     userMessage,
-    outputFormat,
     tools = [],
     continuation = [],
     config,
@@ -90,9 +85,6 @@ export const selectContext = ({
     const mandatoryTokens =
         (systemPrompt === undefined ? 0 : checked(estimateTextTokens(systemPrompt, config))) +
         checked(estimateMessageTokens(userMessage, config)) +
-        (outputFormat === undefined
-            ? 0
-            : checked(estimateOutputFormatTokens(outputFormat, config))) +
         checked(estimateToolDefinitionsTokens(tools, config)) +
         continuation.reduce(
             (sum, message) => sum + checked(estimateInferenceMessageTokens(message, config)),
