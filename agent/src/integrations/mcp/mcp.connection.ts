@@ -12,6 +12,12 @@ export const MCP_STARTUP_TIMEOUT_MS = 10_000
 
 const CLIENT_INFO = { name: 'game-agent', version: '1.0.0' }
 
+// One configured server: its name (for logs and errors) and how to reach it.
+export type McpServerConfig = {
+    readonly name: string
+    readonly transport: Transport
+}
+
 export type McpConnection = {
     // Names of the tools added to the registry.
     readonly toolNames: readonly string[]
@@ -23,11 +29,13 @@ export type McpConnection = {
 // relative path is resolved against the working directory, like .env is. No
 // shell is involved, and the child only inherits the SDK's short list of safe
 // environment variables (HOME, PATH, ...), so it never sees GEMINI_API_KEY.
-export const createStdioTransport = (entryPath: string): Transport => {
+// `setting` names the variable the path came from, for the error message. The
+// process starts only when the connection does.
+export const createStdioTransport = (entryPath: string, setting: string): Transport => {
     const absolutePath = path.resolve(entryPath)
     if (!statSync(absolutePath, { throwIfNoEntry: false })?.isFile()) {
         throw new Error(
-            `GAME_MCP_SERVER_PATH: no file at ${absolutePath}. Build the MCP server first (npm run build).`,
+            `${setting}: no file at ${absolutePath}. Build the MCP server first (npm run build).`,
         )
     }
     // stderr is inherited, so the server's own diagnostics appear in our terminal.
@@ -49,22 +57,22 @@ const discoverTools = async (client: Client): Promise<McpTool[]> => {
 }
 
 type ConnectOptions = {
-    transport: Transport
     registry: ToolRegistry
     logger: Logger
     // Tests pass a shorter one.
     toolTimeoutMs?: number
 }
 
-// Connects, discovers the server's tools once and registers them. If any step
-// fails, the connection is closed before the error is rethrown, so a failed
+// Connects to one server, discovers its tools once and registers them. If any
+// step fails, the connection is closed before the error is rethrown, so a failed
 // startup leaves no child process behind. Tools are not rediscovered later.
 export const connectMcpTools = async ({
+    name,
     transport,
     registry,
     logger,
     toolTimeoutMs = MCP_TOOL_TIMEOUT_MS,
-}: ConnectOptions): Promise<McpConnection> => {
+}: McpServerConfig & ConnectOptions): Promise<McpConnection> => {
     const client = new Client(CLIENT_INFO)
     let closing: Promise<void> | undefined
     let startupComplete = false
@@ -73,7 +81,9 @@ export const connectMcpTools = async ({
     // A failed startup reports its own error instead.
     client.onclose = () => {
         if (startupComplete && closing === undefined) {
-            logger.info('MCP server disconnected; its tools fail until GameAgent restarts')
+            logger.info('MCP server disconnected; its tools fail until GameAgent restarts', {
+                server: name,
+            })
         }
     }
 
@@ -82,11 +92,19 @@ export const connectMcpTools = async ({
         const serverInfo = client.getServerVersion()
         const tools = await discoverTools(client)
         for (const tool of tools) {
-            registry.registerExternal(toExternalTool(client, tool, logger, toolTimeoutMs))
+            registry.registerExternal(
+                toExternalTool({
+                    client,
+                    serverName: name,
+                    tool,
+                    logger,
+                    timeoutMs: toolTimeoutMs,
+                }),
+            )
         }
         const toolNames = tools.map((tool) => tool.name)
         logger.info('MCP server connected', {
-            server: serverInfo?.name ?? 'unknown',
+            server: name,
             version: serverInfo?.version ?? 'unknown',
             tools: toolNames,
         })
@@ -97,8 +115,39 @@ export const connectMcpTools = async ({
             // Ignored on purpose: the original error is the one to report.
         })
         throw new Error(
-            `MCP startup failed: ${error instanceof Error ? error.message : String(error)}`,
+            `MCP startup failed for ${name}: ${error instanceof Error ? error.message : String(error)}`,
             { cause: error },
         )
     }
+}
+
+// Connects to every configured server, one after the other, so tools are
+// registered in configuration order and a duplicate tool name always fails on
+// the later server. Any failure stops the startup: the failing server has closed
+// its own connection, and the ones connected before it are closed here, so no
+// child process is left behind. close() closes every connection.
+export const connectMcpServers = async ({
+    servers,
+    ...options
+}: { servers: readonly McpServerConfig[] } & ConnectOptions): Promise<McpConnection> => {
+    const connections: McpConnection[] = []
+    const closeAll = async (): Promise<void> => {
+        const results = await Promise.allSettled(
+            connections.map((connection) => connection.close()),
+        )
+        const failure = results.find((result) => result.status === 'rejected')
+        if (failure !== undefined) throw failure.reason
+    }
+
+    for (const server of servers) {
+        try {
+            connections.push(await connectMcpTools({ ...options, ...server }))
+        } catch (error) {
+            await closeAll().catch(() => {
+                // Ignored on purpose: the startup error is the one to report.
+            })
+            throw error
+        }
+    }
+    return { toolNames: connections.flatMap((connection) => connection.toolNames), close: closeAll }
 }

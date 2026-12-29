@@ -6,11 +6,10 @@ import { createConversationStore } from './features/chat/conversation.store'
 import { calculatorTool } from './features/tools/calculator.tool'
 import { createToolRegistry } from './features/tools/tool.registry'
 import { createGeminiProvider } from './integrations/llm/gemini/gemini.provider'
-import type { McpConnection } from './integrations/mcp/mcp.connection'
-import { connectMcpTools, createStdioTransport } from './integrations/mcp/mcp.connection'
+import { connectMcpServers, createStdioTransport } from './integrations/mcp/mcp.connection'
 
 // Composition root: the only place that creates real dependencies, and the only
-// file that knows Gemini and the game MCP server are in use.
+// file that knows Gemini and the MCP servers are in use.
 const main = async (): Promise<void> => {
     // Fail fast: refuse to start with invalid configuration.
     const env = parseEnv(process.env)
@@ -26,18 +25,33 @@ const main = async (): Promise<void> => {
     const toolRegistry = createToolRegistry()
     toolRegistry.register(calculatorTool)
 
-    // One MCP connection for the app's lifetime. A configured server that fails
-    // to start stops the app: running without its tools would be confusing.
-    let mcpConnection: McpConnection | undefined
-    if (env.GAME_MCP_SERVER_PATH === undefined) {
-        logger.info('MCP disabled: GAME_MCP_SERVER_PATH is not set')
-    } else {
-        mcpConnection = await connectMcpTools({
-            transport: createStdioTransport(env.GAME_MCP_SERVER_PATH),
-            registry: toolRegistry,
-            logger,
-        })
-    }
+    // One connection per configured MCP server for the app's lifetime. A
+    // configured server that fails to start stops the app: running without its
+    // tools would be confusing. A new server is one more entry here.
+    const configuredMcpServers = [
+        {
+            name: 'game-mcp-server',
+            setting: 'GAME_MCP_SERVER_PATH',
+            entryPath: env.GAME_MCP_SERVER_PATH,
+        },
+        {
+            name: 'game-reviews-mcp-server',
+            setting: 'GAME_REVIEWS_MCP_SERVER_PATH',
+            entryPath: env.GAME_REVIEWS_MCP_SERVER_PATH,
+        },
+    ]
+    const mcpServers = configuredMcpServers.flatMap(({ name, setting, entryPath }) => {
+        if (entryPath === undefined) {
+            logger.info(`MCP server ${name} disabled: ${setting} is not set`)
+            return []
+        }
+        return [{ name, transport: createStdioTransport(entryPath, setting) }]
+    })
+    const mcpConnection = await connectMcpServers({
+        servers: mcpServers,
+        registry: toolRegistry,
+        logger,
+    })
 
     const app = createApp({
         corsOrigin: env.CORS_ORIGIN,
@@ -53,7 +67,7 @@ const main = async (): Promise<void> => {
     const shutdown = createShutdown({
         server,
         cleanup: async () => {
-            await mcpConnection?.close()
+            await mcpConnection.close()
         },
         logger,
     })

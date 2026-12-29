@@ -24,17 +24,24 @@ describe('parseEnv', () => {
         assert.equal(parseEnv(VALID).PORT, 8000)
     })
 
-    it('leaves MCP disabled unless GAME_MCP_SERVER_PATH is set', () => {
-        assert.equal(parseEnv(VALID).GAME_MCP_SERVER_PATH, undefined)
-        assert.equal(
-            parseEnv({ ...VALID, GAME_MCP_SERVER_PATH: ' ../server/dist/index.js ' })
-                .GAME_MCP_SERVER_PATH,
-            '../server/dist/index.js',
-        )
-        assert.throws(
-            () => parseEnv({ ...VALID, GAME_MCP_SERVER_PATH: '  ' }),
-            /GAME_MCP_SERVER_PATH/,
-        )
+    for (const setting of ['GAME_MCP_SERVER_PATH', 'GAME_REVIEWS_MCP_SERVER_PATH'] as const) {
+        it(`leaves the MCP server disabled unless ${setting} is set, and trims it`, () => {
+            assert.equal(parseEnv(VALID)[setting], undefined)
+            assert.equal(
+                parseEnv({ ...VALID, [setting]: ' ../server/dist/index.js ' })[setting],
+                '../server/dist/index.js',
+            )
+            assert.throws(() => parseEnv({ ...VALID, [setting]: '  ' }), new RegExp(setting))
+        })
+    }
+
+    it('accepts one or both MCP server paths', () => {
+        const games = { GAME_MCP_SERVER_PATH: 'games.js' }
+        const reviews = { GAME_REVIEWS_MCP_SERVER_PATH: 'reviews.js' }
+        assert.equal(parseEnv({ ...VALID, ...reviews }).GAME_MCP_SERVER_PATH, undefined)
+        const both = parseEnv({ ...VALID, ...games, ...reviews })
+        assert.equal(both.GAME_MCP_SERVER_PATH, 'games.js')
+        assert.equal(both.GAME_REVIEWS_MCP_SERVER_PATH, 'reviews.js')
     })
 
     it('accepts LOG_LEVEL=debug and rejects unknown levels', () => {

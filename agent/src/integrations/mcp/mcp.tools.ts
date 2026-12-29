@@ -70,14 +70,25 @@ const reasonOf = (error: unknown): string =>
           ? error.message
           : 'unknown'
 
+type ExternalToolOptions = {
+    // The connection to the server that owns the tool: every call goes to it.
+    client: Client
+    // The configured server name, for logs.
+    serverName: string
+    tool: McpTool
+    logger: Logger
+    timeoutMs?: number
+}
+
 // An MCP tool as a registry tool: same name, description and input schema. The
 // server validates the arguments; GameAgent only adds and removes `context`.
-export const toExternalTool = (
-    client: Client,
-    tool: McpTool,
-    logger: Logger,
+export const toExternalTool = ({
+    client,
+    serverName,
+    tool,
+    logger,
     timeoutMs = MCP_TOOL_TIMEOUT_MS,
-): ExternalTool => ({
+}: ExternalToolOptions): ExternalTool => ({
     name: tool.name,
     description: tool.description ?? tool.title ?? '',
     parameters: tool.inputSchema,
@@ -90,7 +101,11 @@ export const toExternalTool = (
             )
         } catch (error) {
             const toolError = toToolError(error, deadline, timeoutMs)
-            logger.info('MCP tool call failed', { tool: tool.name, reason: reasonOf(error) })
+            logger.info('MCP tool call failed', {
+                server: serverName,
+                tool: tool.name,
+                reason: reasonOf(error),
+            })
             throw toolError
         }
         return toToolResult(result)
