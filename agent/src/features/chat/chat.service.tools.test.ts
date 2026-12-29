@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { tool } from '@langchain/core/tools'
 import { z } from 'zod'
 import { HttpError } from '../../core/errors/http-error'
 import { LlmError } from '../../integrations/llm/llm.errors'
@@ -57,12 +58,13 @@ const toolCalls = (calls: LlmToolCall[], usage?: TokenUsage): LlmResponse => ({
 const createTools = () => {
     const tools = createToolRegistry()
     tools.register(calculatorTool)
-    tools.register({
-        name: 'big',
-        description: 'Returns a long text.',
-        inputSchema: z.object({ size: z.int() }),
-        execute: ({ size }) => 'x'.repeat(size),
-    })
+    tools.register(
+        tool(({ size }) => 'x'.repeat(size), {
+            name: 'big',
+            description: 'Returns a long text.',
+            schema: z.object({ size: z.int() }),
+        }),
+    )
     return tools
 }
 const TOOL_TOKENS = estimateToolDefinitionsTokens(createTools().definitions(), exact(1))

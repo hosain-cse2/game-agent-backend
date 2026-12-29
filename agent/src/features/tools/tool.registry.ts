@@ -1,16 +1,22 @@
+import type { ToolCall } from '@langchain/core/messages'
 import { z } from 'zod'
 import type { JsonSchema, JsonValue, LlmToolDefinition } from '../../integrations/llm/llm.types'
+import { isJsonValue } from '../../integrations/llm/llm.types'
 
-// A backend-owned tool. The Zod schema is the single source of truth: it
-// validates the model's arguments, types `execute` and generates the JSON Schema.
-export type Tool<Schema extends z.ZodType = z.ZodType> = {
+// A backend-owned tool, made with LangChain's tool(). The Zod schema is the single
+// source of truth: invoke() validates the model's arguments with it before running
+// the tool, and the registry generates the JSON Schema from it. Throw ToolError
+// for an expected failure the model may see; any other error is reported as a
+// generic failure. The result must be JSON; it is checked when the tool returns.
+// Only what the registry uses is listed, so every LangChain tool() with a Zod
+// object schema fits.
+export type LocalTool = {
     readonly name: string
     // Tells the model what the tool does and when to use it.
     readonly description: string
-    readonly inputSchema: Schema
-    // Receives validated input only. Throw ToolError for an expected failure the
-    // model may see; any other error is reported as a generic failure.
-    readonly execute: (input: z.output<Schema>) => JsonValue | Promise<JsonValue>
+    readonly schema: z.ZodObject
+    // Invalid arguments reject with LangChain's ToolInputParsingException.
+    invoke(call: ToolCall, config: { signal: AbortSignal }): Promise<unknown>
 }
 
 // A tool that validates its own arguments, e.g. one run by another process. It
@@ -38,23 +44,25 @@ export class ToolError extends Error {
     }
 }
 
+// The result of checking GameAgent's own contract, the context. The tool checks
+// its other arguments itself when it runs: a local tool through invoke(), an
+// external tool on its server.
 export type ArgumentValidation =
     | {
           readonly success: true
           // The signal fires at the agent run's deadline; tools may ignore it.
-          readonly execute: (signal: AbortSignal) => JsonValue | Promise<JsonValue>
+          readonly execute: (signal: AbortSignal) => Promise<JsonValue>
       }
     | { readonly success: false; readonly message: string }
 
-// A registered tool with its schema type erased, so tools with different schemas
-// can share one Map without casts. validate() keeps the typed input in a closure.
+// A registered tool, local or external, in one form, so they can share one Map.
 export type RegisteredTool = {
     readonly definition: LlmToolDefinition
     readonly validate: (args: unknown) => Promise<ArgumentValidation>
 }
 
 export type ToolRegistry = {
-    register: <Schema extends z.ZodType>(tool: Tool<Schema>) => void
+    register: (tool: LocalTool) => void
     registerExternal: (tool: ExternalTool) => void
     get: (name: string) => RegisteredTool | undefined
     // What the model is told about every registered tool, in registration order.
@@ -115,11 +123,13 @@ const withContext = (toolName: string, schema: JsonSchema): JsonSchema => {
     }
 }
 
-const toParameters = (tool: Tool): JsonSchema => {
+// Not LangChain's toJsonSchema(): it marks fields that have a default as required,
+// so the model would have to send them.
+const toParameters = (tool: LocalTool): JsonSchema => {
     let schema: JsonSchema
     try {
         // 'input': the model writes the arguments before defaults and transforms apply.
-        schema = z.toJSONSchema(tool.inputSchema, { io: 'input' })
+        schema = z.toJSONSchema(tool.schema, { io: 'input' })
     } catch (error) {
         throw new Error(
             `The input schema of tool "${tool.name}" cannot be converted to JSON Schema`,
@@ -130,6 +140,37 @@ const toParameters = (tool: Tool): JsonSchema => {
     }
     return withContext(tool.name, schema)
 }
+
+// Checks the context, removes it and hands the other arguments to `run` only
+// when the context is valid. The same for local and external tools.
+const checkContext =
+    (
+        run: (input: Readonly<Record<string, unknown>>, signal: AbortSignal) => Promise<JsonValue>,
+    ): RegisteredTool['validate'] =>
+    (args) => {
+        if (!isRecord(args)) return Promise.resolve(NOT_AN_OBJECT)
+        // The context is checked here and never reaches the tool.
+        const { context, ...input } = args
+        const contextResult = contextSchema.safeParse({ context })
+        return Promise.resolve(
+            contextResult.success
+                ? { success: true, execute: (signal) => run(input, signal) }
+                : { success: false, message: z.prettifyError(contextResult.error) },
+        )
+    }
+
+// Runs a local tool through LangChain. The call has no id, so invoke() returns
+// the tool's own value instead of a LangChain ToolMessage.
+const invokeLocalTool =
+    (tool: LocalTool) =>
+    async (input: Readonly<Record<string, unknown>>, signal: AbortSignal): Promise<JsonValue> => {
+        const output = await tool.invoke(
+            { type: 'tool_call', name: tool.name, args: input },
+            { signal },
+        )
+        if (!isJsonValue(output)) throw new ToolError('The tool returned an invalid result.')
+        return output
+    }
 
 // Register tools once, when the app is built. Every mistake here is a bug in our
 // own code, so it throws immediately instead of failing on a user's request.
@@ -156,35 +197,18 @@ export const createToolRegistry = (): ToolRegistry => {
 
     return {
         register: (tool) => {
-            add(tool.name, tool.description, toParameters(tool), async (args) => {
-                if (!isRecord(args)) return NOT_AN_OBJECT
-                // The context is checked here and never reaches the tool.
-                const { context, ...input } = args
-                const contextResult = contextSchema.safeParse({ context })
-                const inputResult = await tool.inputSchema.safeParseAsync(input)
-                if (contextResult.success && inputResult.success) {
-                    return { success: true, execute: () => tool.execute(inputResult.data) }
-                }
-                const message = [contextResult, inputResult]
-                    .flatMap((result) => (result.success ? [] : [z.prettifyError(result.error)]))
-                    .join('\n')
-                return { success: false, message }
-            })
+            add(
+                tool.name,
+                tool.description,
+                toParameters(tool),
+                checkContext(invokeLocalTool(tool)),
+            )
         },
         registerExternal: (tool) => {
             // A deep copy: the definition can't change, or be changed through, the caller's schema.
             const parameters = withContext(tool.name, structuredClone(tool.parameters))
-            add(tool.name, tool.description, parameters, (args) => {
-                if (!isRecord(args)) return Promise.resolve(NOT_AN_OBJECT)
-                // Only GameAgent's own contract is checked here; the tool validates the rest.
-                const { context, ...input } = args
-                const contextResult = contextSchema.safeParse({ context })
-                return Promise.resolve(
-                    contextResult.success
-                        ? { success: true, execute: (signal) => tool.execute(input, signal) }
-                        : { success: false, message: z.prettifyError(contextResult.error) },
-                )
-            })
+            // Only GameAgent's own contract is checked here; the tool validates the rest.
+            add(tool.name, tool.description, parameters, checkContext(tool.execute))
         },
         get: (name) => tools.get(name),
         definitions: () => [...tools.values()].map((tool) => tool.definition),

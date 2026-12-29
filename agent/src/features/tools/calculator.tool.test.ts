@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { ToolInputParsingException } from '@langchain/core/tools'
 import { calculatorTool } from './calculator.tool'
 import { executeToolCall } from './tool.executor'
 import { createToolRegistry, ToolError } from './tool.registry'
@@ -29,14 +30,21 @@ describe('calculatorTool', () => {
         })
     }
 
-    it('is deterministic', () => {
+    it('is deterministic', async () => {
         const input = { operation: 'divide' as const, numbers: [1, 3] }
-        assert.deepEqual(calculatorTool.execute(input), calculatorTool.execute(input))
+        assert.deepEqual(await calculatorTool.invoke(input), await calculatorTool.invoke(input))
+    })
+
+    it('is a LangChain tool that validates its own arguments', async () => {
+        await assert.rejects(
+            calculatorTool.invoke({ operation: 'add', numbers: [1] }),
+            (error) => error instanceof ToolInputParsingException,
+        )
     })
 
     it('reports division by zero as an error for the model', async () => {
-        assert.throws(
-            () => calculatorTool.execute({ operation: 'divide', numbers: [1, 2, 0] }),
+        await assert.rejects(
+            calculatorTool.invoke({ operation: 'divide', numbers: [1, 2, 0] }),
             (error) => error instanceof ToolError,
         )
         assert.deepEqual(await calculate({ operation: 'divide', numbers: [1, 0] }), {

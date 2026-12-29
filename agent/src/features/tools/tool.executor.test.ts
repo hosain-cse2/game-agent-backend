@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { tool } from '@langchain/core/tools'
 import { z } from 'zod'
 import type { LlmToolCall } from '../../integrations/llm/llm.types'
 import { calculatorTool } from './calculator.tool'
@@ -8,29 +9,34 @@ import { createToolRegistry, ToolError } from './tool.registry'
 
 const registry = createToolRegistry()
 registry.register(calculatorTool)
-registry.register({
-    name: 'async_upper',
-    description: 'Upper-cases text after a delay.',
-    inputSchema: z.object({ text: z.string() }),
-    execute: async ({ text }) => {
-        await new Promise((resolve) => setTimeout(resolve, 1))
-        return text.toUpperCase()
-    },
-})
-registry.register({
-    name: 'broken',
-    description: 'Always fails.',
-    inputSchema: z.object({}),
-    execute: () => {
-        throw new Error('SECRET connection string postgres://user:password@host')
-    },
-})
-registry.register({
-    name: 'rejects',
-    description: 'Fails asynchronously with an expected error.',
-    inputSchema: z.object({}),
-    execute: () => Promise.reject(new ToolError('Nothing found.')),
-})
+registry.register(
+    tool(
+        async ({ text }) => {
+            await new Promise((resolve) => setTimeout(resolve, 1))
+            return text.toUpperCase()
+        },
+        {
+            name: 'async_upper',
+            description: 'Upper-cases text after a delay.',
+            schema: z.object({ text: z.string() }),
+        },
+    ),
+)
+registry.register(
+    tool(
+        () => {
+            throw new Error('SECRET connection string postgres://user:password@host')
+        },
+        { name: 'broken', description: 'Always fails.', schema: z.object({}) },
+    ),
+)
+registry.register(
+    tool(() => Promise.reject(new ToolError('Nothing found.')), {
+        name: 'rejects',
+        description: 'Fails asynchronously with an expected error.',
+        schema: z.object({}),
+    }),
+)
 
 // Adds the required context to object arguments (see tool.registry.test.ts for its rules).
 const call = (name: string, args: unknown, id = 'call-1'): LlmToolCall => ({
@@ -81,6 +87,30 @@ describe('executeToolCall', () => {
         })
     }
 
+    it("passes on LangChain's schema errors, without the arguments", async () => {
+        const result = await executeToolCall(
+            registry,
+            call('calculate', { operation: 'power', numbers: [2, 3] }),
+        )
+        assert.ok('error' in result.output)
+        assert.equal(result.output.error.code, 'invalid_arguments')
+        // The invalid field and the allowed values, not LangChain's exact wording.
+        assert.match(result.output.error.message, /at operation/)
+        assert.match(result.output.error.message, /"add"\|"subtract"\|"multiply"\|"divide"/)
+        assert.doesNotMatch(result.output.error.message, /power/)
+    })
+
+    it('reports a missing context as invalid arguments', async () => {
+        const result = await executeToolCall(registry, {
+            id: 'c1',
+            name: 'calculate',
+            arguments: { operation: 'add', numbers: [2, 3] },
+        })
+        assert.ok('error' in result.output)
+        assert.equal(result.output.error.code, 'invalid_arguments')
+        assert.match(result.output.error.message, /at context/)
+    })
+
     it('hides the details of an unexpected failure', async () => {
         const result = await executeToolCall(registry, call('broken', {}))
         assert.deepEqual(result.output, {
@@ -101,17 +131,21 @@ describe('executeToolCalls', () => {
     it('runs every call in order, one at a time, and keeps that order', async () => {
         const order: string[] = []
         const tracked = createToolRegistry()
-        tracked.register({
-            name: 'track',
-            description: 'Records its label.',
-            inputSchema: z.object({ label: z.string(), delay: z.number() }),
-            execute: async ({ label, delay }) => {
-                order.push(`start ${label}`)
-                await new Promise((resolve) => setTimeout(resolve, delay))
-                order.push(`end ${label}`)
-                return label
-            },
-        })
+        tracked.register(
+            tool(
+                async ({ label, delay }) => {
+                    order.push(`start ${label}`)
+                    await new Promise((resolve) => setTimeout(resolve, delay))
+                    order.push(`end ${label}`)
+                    return label
+                },
+                {
+                    name: 'track',
+                    description: 'Records its label.',
+                    schema: z.object({ label: z.string(), delay: z.number() }),
+                },
+            ),
+        )
 
         const results = await executeToolCalls(tracked, [
             call('track', { label: 'slow', delay: 10 }, 'a'),
@@ -152,15 +186,15 @@ describe('the deadline signal', () => {
     it('stops a call from starting once the deadline has passed', async () => {
         let ran = false
         const tracked = createToolRegistry()
-        tracked.register({
-            name: 'never',
-            description: 'Must not run.',
-            inputSchema: z.object({}),
-            execute: () => {
-                ran = true
-                return 'ran'
-            },
-        })
+        tracked.register(
+            tool(
+                () => {
+                    ran = true
+                    return 'ran'
+                },
+                { name: 'never', description: 'Must not run.', schema: z.object({}) },
+            ),
+        )
 
         const result = await executeToolCall(tracked, call('never', {}), AbortSignal.abort())
 

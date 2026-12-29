@@ -11,6 +11,21 @@ export type LlmMessage = {
 export type JsonValue =
     string | number | boolean | null | readonly JsonValue[] | { readonly [key: string]: JsonValue }
 
+// For values typed only at runtime, e.g. a tool's result. Rejects NaN and Infinity,
+// which JSON.stringify would turn into null, and class instances such as a Date,
+// which it would change.
+export const isJsonValue = (value: unknown): value is JsonValue => {
+    if (value === null || ['string', 'boolean'].includes(typeof value)) return true
+    if (typeof value === 'number') return Number.isFinite(value)
+    if (Array.isArray(value)) return value.every(isJsonValue)
+    if (typeof value !== 'object') return false
+    const prototype: unknown = Object.getPrototypeOf(value)
+    return (
+        (prototype === Object.prototype || prototype === null) &&
+        Object.values(value).every(isJsonValue)
+    )
+}
+
 // Plain JSON Schema, so neither these contracts nor the providers depend on the
 // library a caller uses to define its schemas.
 export type JsonSchema = Readonly<Record<string, unknown>>
