@@ -25,13 +25,16 @@ export const estimateToolDefinitionsTokens = (
     config: EstimationConfig,
 ): number => (tools.length === 0 ? 0 : estimateTextTokens(JSON.stringify(tools), config))
 
-// Tool calls and results are estimated from their whole serialized message,
-// including opaque provider state (such as thought signatures). That repeats
-// some content, so the estimate errs on the high side.
+// Tool calls and results are estimated from their serialized message. A tool
+// call's opaque providerState (such as Gemini's thought signatures) is left out:
+// it is still sent unchanged, but counted as text it added ~550 estimated tokens
+// per tool round while Gemini reported far fewer actual input tokens.
 export const estimateInferenceMessageTokens = (
     message: LlmInferenceMessage,
     config: EstimationConfig,
-): number =>
-    'content' in message
-        ? estimateMessageTokens(message, config)
-        : estimateTextTokens(JSON.stringify(message), config)
+): number => {
+    if ('content' in message) return estimateMessageTokens(message, config)
+    if (message.role === 'tool') return estimateTextTokens(JSON.stringify(message), config)
+    const { providerState: _opaqueProviderState, ...estimatedFields } = message
+    return estimateTextTokens(JSON.stringify(estimatedFields), config)
+}

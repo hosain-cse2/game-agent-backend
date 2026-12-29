@@ -190,6 +190,26 @@ describe('selectContext', () => {
             assert.equal(selection.excludedTurns, 1)
         })
 
+        it('does not count providerState, but passes the tool call message on unchanged', () => {
+            const [toolCallMessage, toolResultMessage] = continuation
+            const withProviderState = {
+                ...toolCallMessage,
+                providerState: { thoughtSignatures: ['x'.repeat(500)] },
+            }
+            const continuationWithState = [withProviderState, toolResultMessage]
+            const mandatory = 20 + TOOLS_TOKENS + CONTINUATION_TOKENS
+            const selection = fitting(
+                select([...turn(1)], mandatory + 20, {
+                    tools,
+                    continuation: continuationWithState,
+                }),
+            )
+            assert.equal(selection.estimatedInputTokens, mandatory + 20)
+            assert.equal(selection.includedTurns, 1)
+            // The same object, so providerState still reaches the provider.
+            assert.equal(selection.messages.at(-2), withProviderState)
+        })
+
         it('rejects when the mandatory context with tool results exceeds the budget', () => {
             const mandatory = 20 + TOOLS_TOKENS + CONTINUATION_TOKENS
             assert.deepEqual(select([], mandatory - 1, { tools, continuation }), {

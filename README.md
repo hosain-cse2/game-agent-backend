@@ -2,7 +2,7 @@
 
 > A learning-first agentic AI backend for intelligent game discovery and personalized gaming assistance.
 
-**Status:** Stage 8 (MCP) completed; Stage 9 (LangChain) in progress: 9.2–9.5 completed (9.5: two MCP servers integrated on the official MCP SDK; LangChain's MCP adapter evaluated and not adopted); next: 9.6 (Context Engineering and Token Accounting) — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP servers | **Language:** TypeScript
+**Status:** Stage 9 (LangChain) completed; next: Stage 10 (LangGraph) — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP servers | **Language:** TypeScript
 
 ## 1. Project vision
 
@@ -28,10 +28,12 @@ The initial target is a small end-to-end prototype within one week of focused le
 | 6     | Native Tool Calling           | Completed                                                 |
 | 7     | Agent Loop                    | Completed                                                 |
 | 8     | Model Context Protocol (MCP)  | Completed                                                 |
+| 9     | LangChain                     | Completed (9.7 deferred to Stage 10)                      |
+| 10    | LangGraph                     | Next                                                      |
 
 **Implemented today:** a React chat UI (separate repository) talks to `POST /api/chat`, which answers multi-turn conversations with Gemini through a provider-independent `LlmProvider`. Conversation history and cumulative token usage are server-owned and kept **in memory**; each request sends only the newest complete turns that fit an estimated input token budget. The model can call a local tool (`calculate`) and the tools of the standalone MCP servers that are configured (`searchGames` with `GAME_MCP_SERVER_PATH`, `getGameReviews` with `GAME_REVIEWS_MCP_SERVER_PATH`) inside a bounded agent loop: up to 5 inferences, 10 executed tool calls and 50 seconds per message. Requests and LLM responses are validated at runtime, and failures map to safe, classified error responses.
 
-**Not implemented yet:** summarization, retries, structured output (removed as unused in Stage 9.3; planned for Stage 13), real game data (the MCP server uses a static sample catalogue), AI frameworks beyond LangChain's chat model and tool abstractions (`tool()`, `bindTools()`), persistence, memory, RAG, authentication and deployment. The remaining stages are listed in the [roadmap](#10-learning-and-implementation-roadmap).
+**Not implemented yet:** summarization, retries, structured output (removed as unused in Stage 9.3; planned for Stage 13), real game data (the MCP server uses a static sample catalogue), LangGraph (the agent loop is still our own; Stage 10), persistence, memory, RAG, authentication and deployment. The remaining stages are listed in the [roadmap](#10-learning-and-implementation-roadmap).
 
 ## 3. Learning objectives and philosophy
 
@@ -162,6 +164,11 @@ This diagram shows **responsibilities**, not the current implementation and not 
 - The Agent application is a **modular monolith**; the MCP server is a separately runnable and deployable application inside the backend repository.
 - **Provider-independent LLM integration:** features depend on `LlmProvider` and provider-independent types (`LlmMessage`, `LlmResponse`, `TokenUsage`), never on Gemini directly.
 - **Manual implementation before AI framework adoption.** Done for the fundamentals (Stages 1–7); frameworks are introduced from Stage 9.
+- **Framework boundaries after Stage 9 (LangChain).** Each component uses LangChain only where it reduced our own code without losing behaviour:
+  - **LangChain:** chat models and messages (`ChatGoogle` behind `LlmProvider`), local tool definitions and execution (`tool()`, `tool.invoke()`) and tool binding (`bindTools()`).
+  - **Official MCP SDK:** multi-server MCP integration (`connectMcpServers()`). LangChain's MCP adapter was not adopted: see [LangChain MCP adapter evaluation](#mcp-integration).
+  - **Our own:** context selection, token estimation (improved in Stage 9.6) and cumulative token accounting. LangChain's token counting and `trimMessages()` were not adopted: see [Context engineering](#context-engineering).
+  - **Deferred:** structured final output to Stage 13; agent orchestration stays our manual `AgentExecutor` until Stage 10, when it moves to LangGraph.
 - **Functional-first architecture with explicit dependency injection:** factory functions and closures, dependencies passed in manually (no DI framework), one composition root (`index.ts`). Classes only where they add something, such as `LlmError` and `HttpError` for `instanceof` checks.
 - **KISS, YAGNI and SOLID.** New modules are created only when an implementation requires them.
 
@@ -209,7 +216,7 @@ The MCP server owns game-provider integration and tool input/output validation. 
 | CORS                 | `cors` middleware, origin from `CORS_ORIGIN`                                                                              | In use                                                                  |
 | Quality              | ESLint, type-aware linting, Prettier, TypeScript                                                                          | In use                                                                  |
 | Testing              | Node's built-in `node:test`, run through `tsx`                                                                            | In use                                                                  |
-| AI frameworks        | LangChain and LangGraph (TypeScript)                                                                                      | LangChain chat model (Stage 9.2) and tools (Stage 9.4) in use; the rest planned (Stages 9–10) |
+| AI frameworks        | LangChain and LangGraph (TypeScript)                                                                                      | LangChain chat model, messages and tools in use (Stage 9); LangGraph next (Stage 10) |
 | MCP                  | Official TypeScript MCP SDK v2 (`@modelcontextprotocol/server` and `/client`), stdio transport                            | In use (server and client)                                              |
 | Persistence          | PostgreSQL                                                                                                                | Proposed; finalize when needed                                          |
 | Vector storage       | pgvector                                                                                                                  | Proposed; finalize with RAG                                             |
@@ -379,7 +386,7 @@ Behavioral differences and limitations:
 
 **Live validation (2026-12-28, Stage 9.4, `gemini-3.5-flash-lite`).** Four chat requests (`POST /api/chat`), all HTTP 200, which made **8 Gemini inferences** in total (1 + 2 + 2 + 3: each tool round adds one), with tool execution confirmed by the debug logs (`LOG_LEVEL=debug`): a greeting answered without tool calls (1 inference); "1234.5 multiplied by 3" → `calculate multiply [1234.5, 3]` → `3703.5` (2 inferences, 1 tool round); Puzzle games → `searchGames {genre: "Puzzle", limit: 3}` (MCP) → three catalogue games, named with their catalogue prices (2 inferences, 1 tool round); two RPGs and their total → `searchGames {genre: "RPG", limit: 2}`, then, in a second tool round, `calculate add [59.99, 29.99]` → `89.98` (3 inferences, 2 tool rounds). Gemini sent its own call ids (`call_…`), each result was linked to its call, and the unchanged model turns (with thought signatures) were accepted in later rounds.
 
-**Budget.** The tool definitions, tool calls and results count as mandatory context, estimated from their serialized JSON (including provider state, so on the high side). See [Agent loop](#agent-loop) for what happens when they no longer fit.
+**Budget.** The tool definitions, tool calls and results count as mandatory context, estimated from their serialized JSON, without the opaque provider state (see [Context engineering](#context-engineering)). See [Agent loop](#agent-loop) for what happens when they no longer fit.
 
 **Token accounting.** See [Agent loop](#agent-loop).
 
@@ -599,7 +606,7 @@ New history is always built from the complete stored history, never from the sel
 
 Messages are never truncated and turns are never split. If even the newest turn is too large, only the mandatory context is sent. Stored history that does not consist of complete turns is a bug and fails with `500`.
 
-**Estimation** (`token.estimator.ts`) is local and approximate: `Math.ceil(content.length / charactersPerToken) + messageOverheadTokens` per message, where `length` counts UTF-16 code units. Tool definitions (together, as one piece of text) and tool-call and tool-result messages are estimated the same way from their serialized JSON, which errs on the high side. There is no tokenizer dependency and no `countTokens` request.
+**Estimation** (`token.estimator.ts`) is local and approximate: `Math.ceil(content.length / charactersPerToken) + messageOverheadTokens` per message, where `length` counts UTF-16 code units. Tool definitions (together, as one piece of text) and tool-call and tool-result messages are estimated the same way from their serialized JSON. A tool call's opaque `providerState` (Gemini's thought signatures) is left out of the estimate but still sent unchanged (Stage 9.6, see below). There is no tokenizer dependency and no `countTokens` request.
 
 **Configuration** (`DEFAULT_CONTEXT_CONFIG` in `context.config.ts`):
 
@@ -614,10 +621,24 @@ The effective budget is `Math.floor(inputTokenBudget * (1 - safetyMargin))`: 737
 
 **Estimated vs. actual.** The budget is a hard limit on _estimated_ tokens and only a soft limit on _actual_ tokens. After each saved turn, the usage log records the estimate next to the provider's count. If the actual count exceeds `inputTokenBudget`, the reply is kept, the difference is logged and nothing is retried. Estimates never replace reported usage.
 
+**Stage 9.6 evaluation and decision (2026-12-29).** Investigation only, offline and without new API calls: the per-inference estimates and Gemini's reported input tokens from the Stage 9.4 and 9.5.3 live runs were reused, and the 9.5.3 run (three tools, three tool rounds, four inferences) was replayed locally with each approach.
+
+| Approach                                       | Estimate ÷ actual (inferences 1–4) | Notes                                                                                     |
+| ---------------------------------------------- | ---------------------------------- | ----------------------------------------------------------------------------------------- |
+| Own estimate, with `providerState` (before)    | 1.46, 1.97, 2.32, 2.68             | Each tool round added ~550 estimated tokens of thought signatures; actual grew by 89–280 |
+| Own estimate, without `providerState` (B1)     | 1.46, 1.43, 1.46, 1.47             | Stable, still a safe overestimate                                                         |
+| 4 characters per token, without it (B2)        | 1.10, 1.08, 1.10, 1.11             | Matches Google's "about 4 characters per token"; one English scenario only                |
+| LangChain `getNumTokens()`                     | 0.93, 0.98, 1.02, 1.05             | `ChatGoogle` has no model name, so a GPT-2 tokenizer is downloaded at runtime; can undercount |
+| Gemini `countTokens`                           | not measured                       | Exact, but a network call before every inference, outside LangChain                       |
+
+- **Implemented: B1.** Tool-call messages are estimated without their opaque `providerState`; it is still sent to Gemini unchanged. `charactersPerToken: 3`, the 10% safety margin, the selection algorithm and the token accounting are unchanged.
+- **Deferred: B2** (3 → 4 characters per token). It is supported by a single English scenario; other languages, code and longer conversations are untested. It stays a separate, reversible configuration decision.
+- **Retained: our own context engineering.** LangChain's `trimMessages()` could replace only the walk back over turns. The mandatory context, tool definitions in the budget, the `context_limit` error and the included/excluded turn counts would stay ours, it would need conversions to LangChain messages in provider-independent code, and with a budget too small for the mandatory context it returned `[undefined]` instead of failing. LangChain's token counting is not Gemini's tokenizer, and `ChatGoogle` 0.2.23 offers no model-specific counting.
+
 **Current limitations:**
 
 - The defaults are experimental and only **partly validated** (Stage 4D.6). One live request on 2026-12-16 with an English conversation near the budget was estimated at 6,861 input tokens; Gemini reported 4,076. So the estimate was about 1.7 times too high: safe, but history is dropped earlier than necessary. One sample does not justify changing the defaults. Other languages and code are untested; Japanese or Chinese can use more tokens per character than estimated.
-- Excluded turns are invisible to the model: there is no summary of them, and the API does not tell the client.
+- Excluded turns are invisible to the model: there is no summary of them, and the API does not tell the client (rolling summaries, structured memory and relevance-based retrieval are [future considerations](#future-considerations-documented-not-implemented)).
 - Stored history is unbounded and in memory.
 
 ### Token accounting
@@ -672,6 +693,8 @@ The LLM is a probabilistic component. Never assume that valid-looking model outp
 | Fallback strategies (for example another model or a graceful degraded answer)                    | Planned (Stage 4E)                                  |
 
 ### Future considerations (documented, not implemented)
+
+**Advanced context management.** The context window is a sliding window of complete turns; excluded turns are simply not sent. Rolling summaries of excluded turns, structured memory (facts and preferences extracted from conversations) and relevance-based retrieval of earlier turns or documents are future architectural options, to be evaluated with Stage 11 (Memory) and Stage 12 (RAG). None is decided or implemented.
 
 **Validation failures are not all client errors.** The error handler maps every `ZodError` to `400`, which is correct only for request validation. A failure validating LLM output, tool arguments or external API responses is not the client's fault and must not become `400`: handle it inside the agent (re-prompt, bounded retry, fallback) or report it as a server-side or upstream error. The Gemini provider already follows this rule: it validates with `safeParse` and throws `LlmError`, which maps to `502`/`503`/`504`. Apply the same rule to tool arguments and game APIs when they are introduced.
 
@@ -751,8 +774,8 @@ Stages 8–15 were reordered and renumbered after Stage 7 and again in Stage 8. 
 | Stage | Name                         | Status      |
 | ----- | ---------------------------- | ----------- |
 | 8     | Model Context Protocol (MCP) | Completed   |
-| 9     | LangChain                    | In progress |
-| 10    | LangGraph                    | Planned     |
+| 9     | LangChain                    | Completed   |
+| 10    | LangGraph                    | Next        |
 
 LangChain and LangGraph come after the fundamentals were implemented manually, to reduce custom implementation complexity.
 
@@ -764,7 +787,7 @@ LangChain and LangGraph come after the fundamentals were implemented manually, t
 - **9 — LangChain.**
   - Learning objectives: model, message, tool and structured output abstractions, and how they map to the manual implementation.
   - Minimum deliverable: selected custom components replaced by LangChain where that reduces complexity, with the public API unchanged.
-  - Progress: 9.1 (fundamentals) completed; 9.2 (Chat Models and Messages: the Gemini provider on LangChain's `ChatGoogle` instead of manual REST, behind the unchanged `LlmProvider`; limitations under [Token accounting](#token-accounting)) completed; 9.3 (Structured Output cleanup: concepts and LangChain's `withStructuredOutput()` studied; the investigation found no production caller, so the unused manual implementation was removed; no experiment or migration is needed now) completed; 9.4 (LangChain Tool Calling: the calculator as a LangChain `tool()`, local tools validated and run by `tool.invoke()`, the Gemini provider binding tools with `bindTools()`; the manual agent loop and MCP tools kept; see [Tool calling](#tool-calling)) completed; 9.5 in progress (see below). The manual implementation is preserved under the Git tag `v0.1.0-manual`.
+  - Progress: 9.1 (fundamentals) completed; 9.2 (Chat Models and Messages: the Gemini provider on LangChain's `ChatGoogle` instead of manual REST, behind the unchanged `LlmProvider`; limitations under [Token accounting](#token-accounting)) completed; 9.3 (Structured Output cleanup: concepts and LangChain's `withStructuredOutput()` studied; the investigation found no production caller, so the unused manual implementation was removed; no experiment or migration is needed now) completed; 9.4 (LangChain Tool Calling: the calculator as a LangChain `tool()`, local tools validated and run by `tool.invoke()`, the Gemini provider binding tools with `bindTools()`; the manual agent loop and MCP tools kept; see [Tool calling](#tool-calling)) completed; 9.5, 9.6 and 9.8 completed (see below); 9.7 deferred to Stage 10. The manual implementation is preserved under the Git tag `v0.1.0-manual`.
   - Stage 9.5 (revised): Multiple MCP servers and LangChain's MCP adapter. The original plan was to replace GameAgent's MCP client with LangChain's MCP adapter (`@langchain/mcp-adapters`). With one server, the existing client on the official MCP SDK is small and simple, so the migration alone would add a dependency (the adapter requires `@langchain/langgraph`) without a clear benefit. The revised plan first adds a second server and connects both manually, then decides with evidence whether the adapter is worth it:
     - 9.5.1: MCP adapter fundamentals. Completed.
     - 9.5.2: a second standalone MCP server, `game-reviews-mcp-server` (see [MCP server](#mcp-server)). Completed.
@@ -773,8 +796,10 @@ LangChain and LangGraph come after the fundamentals were implemented manually, t
     - 9.5.5: evaluate LangChain's MCP adapter 2.0.3. Not adopted: see [LangChain MCP adapter evaluation](#mcp-integration). Completed.
     - 9.5.6: comparison, validation and merge. Completed.
   - Stage 9.5 status: **completed** (Multi-Server MCP Integration and Adapter Evaluation).
-  - Next: **9.6 — Context Engineering and Token Accounting** with LangChain.
+  - Stage 9.6: Context Engineering and Token Accounting, **completed**. Evaluated LangChain's token counting, `trimMessages()` and Gemini's `countTokens`; retained our own estimator and context selection, implemented B1 (the opaque `providerState` is left out of tool-call estimates) and deferred B2 (4 characters per token). Details under [Context engineering](#context-engineering).
   - Deferred: 9.7 (agent orchestration and middleware concepts) moves to Stage 10, so the agent loop is migrated once, to LangGraph, instead of twice in a row.
+  - Stage 9.8: final review and architectural decisions, **completed**. The resulting framework boundaries are listed under [Architectural decisions](#53-architectural-decisions).
+  - Stage 9 status: **completed**. Next: **Stage 10 — LangGraph**.
 - **10 — LangGraph.**
   - Learning objectives: graphs, nodes, edges, state, checkpoints and execution control.
   - Minimum deliverable: the agent loop on LangGraph, compared with the manual `AgentExecutor` (limits, deadline, token accounting).
