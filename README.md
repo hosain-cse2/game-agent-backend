@@ -2,7 +2,7 @@
 
 > A learning-first agentic AI backend for intelligent game discovery and personalized gaming assistance.
 
-**Status:** Stage 8 (MCP) completed; Stage 9 (LangChain) in progress: 9.2, 9.3 and 9.4 (LangChain Tool Calling) completed; 9.5 (multiple MCP servers and LangChain's MCP adapter) in progress: 9.5.1 and 9.5.2 completed, 9.5.3 (both MCP servers integrated manually) implemented, awaiting review — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP servers | **Language:** TypeScript
+**Status:** Stage 8 (MCP) completed; Stage 9 (LangChain) in progress: 9.2–9.5 completed (9.5: two MCP servers integrated on the official MCP SDK; LangChain's MCP adapter evaluated and not adopted); next: 9.6 (Context Engineering and Token Accounting) — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP servers | **Language:** TypeScript
 
 ## 1. Project vision
 
@@ -367,13 +367,13 @@ Tool calls are run by the agent loop (see [Agent loop](#agent-loop)). Tool calls
 - **The JSON Schema generation**: LangChain's `toJsonSchema()` would mark fields that have a default as required, so the model would have to send them.
 - **The `context` argument**: the registry still adds it to every definition, checks it and removes it before the tool runs, for local and MCP tools alike (one shared check).
 - **The agent loop, executor and error codes**: limits, deadline, batch rejection, token accounting and logging are unchanged. LangChain's tool runner and `createAgent()` are not used (LangGraph is Stage 10).
-- **The MCP tools**: still `ExternalTool`s with their own validation on the server; their migration is Stage 9.5 (LangChain MCP Integration).
+- **The MCP tools**: still `ExternalTool`s with their own validation on the server, on the official MCP SDK (LangChain's MCP adapter was evaluated in Stage 9.5 and not adopted; see [MCP integration](#mcp-integration)).
 
 How a local tool is run: the registry calls `tool.invoke()` with a LangChain `ToolCall` that has **no id**, so LangChain returns the tool's own value instead of a `ToolMessage`, and checks at runtime that it is JSON (LangChain types tool output as `any`). The deadline signal is passed as the `signal` option: LangChain rejects a call whose signal has already fired without running the tool.
 
 Behavioral differences and limitations:
 
-- **Schemas reach Gemini reduced to its subset.** `bindTools()` keeps only the keywords Gemini's `parameters` support (`type`, `properties`, `required`, `enum`, `items`, `minimum`/`maximum`, `minLength`, `minItems`/`maxItems`, `description`, `anyOf`, …) and drops the rest (`additionalProperties`, `$schema`, `const`, `oneOf`, …). For `calculate` and `searchGames` nothing is lost: every constraint they use is supported, and property order (`context` first) is kept. A schema with `$ref` or a union type (`"type": ["string", "number"]`) makes every request with that tool fail before anything is sent; the current tools have neither. Previously the provider sent `parametersJsonSchema`, which passed any JSON Schema unchanged. Open for Stage 9.5: MCP servers can publish arbitrary JSON Schema, so how to handle schemas outside this subset (reject such a tool at registration, simplify the schema, or send it as `parametersJsonSchema`) is to be investigated there.
+- **Schemas reach Gemini reduced to its subset.** `bindTools()` keeps only the keywords Gemini's `parameters` support (`type`, `properties`, `required`, `enum`, `items`, `minimum`/`maximum`, `minLength`, `minItems`/`maxItems`, `description`, `anyOf`, …) and drops the rest (`additionalProperties`, `$schema`, `const`, `oneOf`, …). For `calculate` and `searchGames` nothing is lost: every constraint they use is supported, and property order (`context` first) is kept. A schema with `$ref` or a union type (`"type": ["string", "number"]`) makes every request with that tool fail before anything is sent; the current tools have neither. Previously the provider sent `parametersJsonSchema`, which passed any JSON Schema unchanged. Still open: MCP servers can publish arbitrary JSON Schema, so a future server with schemas outside this subset needs a decision (reject such a tool at registration, simplify the schema, or send it as `parametersJsonSchema`). The Stage 9.5 adapter evaluation showed that LangChain's MCP adapter passes schemas through unchanged, so it would not solve this: the limitation is in binding tools to the model, not in the MCP client. Both current MCP tools fit the subset.
 - **A missing context is now reported on its own.** The tool's own arguments are validated by LangChain when it runs, so when the context is invalid they are not checked: the model gets the context error first and any argument errors on its next call. Previously both were reported together.
 - **Argument error messages** start with LangChain's line "Received tool input did not match expected schema", followed by the same Zod errors as before.
 
@@ -555,6 +555,16 @@ An unset variable disables that server (logged as `MCP server <name> disabled: <
 **Example flow** (live run, Stage 8.6): "Find three RPG games and calculate their total price…" → inference 1 calls `searchGames {genre: "RPG", limit: 3}` (MCP) → inference 2 calls `calculate add [59.99, 29.99, 39.99]` (local) → inference 3 answers €129.97, noting these are sample catalogue prices. 3 inferences, 2 tool rounds, 2 executed tool calls.
 
 **Example flow with both servers** (live run, Stage 9.5.3, `gemini-3.5-flash-lite`): "Search for RPG games, retrieve available sample reviews for those games, recommend two highly rated options, and calculate their total price using your available tools." → inference 1 calls `searchGames {genre: "RPG", limit: 5}` (`game-mcp-server`) → inference 2 calls `getGameReviews` for the five games (`game-reviews-mcp-server`; four reviews, `Persona 5 Royal` in `notFound`) → inference 3 calls `calculate add [59.99, 59.99]` (local) → inference 4 answers with Baldur's Gate 3 (9.5) and Elden Ring (9.4), "€119.98", describing the ratings as sample ratings from demo data. One chat request, 4 inferences, 3 tool rounds, 3 executed tool calls, no errors.
+
+**LangChain MCP adapter evaluation (Stage 9.5.5).** `@langchain/mcp-adapters` 2.0.3 was evaluated as a replacement for `connectMcpServers()` and the result and error mapping, with a prototype on a separate branch (later deleted) and probes against real stdio servers. It is compatible on paper (CommonJS, MCP SDK v2, Zod 4, stdio, several servers), but it was **not adopted**:
+
+- **Startup timeout and cleanup.** The adapter has no startup timeout and exposes no transport, process or abort signal for discovery. With a server that never answered the MCP handshake, discovery was still pending after 88 s and `close()` after 15 s, so a hanging server would hang GameAgent's startup. The current client fails after 10 s and ends the child process.
+- **Argument validation.** LangChain checks the arguments against the JSON Schema before the server sees them, and its error has no detail ("Received tool input did not match expected schema"); today the model gets the server's message, e.g. `limit: Too big: expected number to be <=10`, and can correct its call.
+- **Structured results.** `structuredContent` arrives as an artifact of a `ToolMessage` (only when the call has an id), so it still has to be unpacked, and SDK errors arrive wrapped in `ToolException` and still have to be mapped. Local and MCP tools could not share one registration path without that extra handling.
+- **Complexity.** The prototype was 168 code lines against 205 for `mcp.connection.ts` and `mcp.tools.ts`, before restoring the missing behavior (detailed argument errors, disconnect and version logs, the startup timeout). Tests would need real child processes, because the adapter accepts no in-memory transport.
+- **Dependencies.** It requires `@langchain/langgraph` (a required peer, imported at runtime) and adds `@modelcontextprotocol/core`: about 16 MB and 150 lockfile lines, for no use of LangGraph.
+
+**Decision:** GameAgent keeps its client on the official MCP SDK. The adapter may be reconsidered later, for example in Stage 10 when LangGraph is a dependency anyway, if a future version adds a startup timeout or custom transports and brings a clear architectural benefit.
 
 **Limitations.** One connection per server for the process lifetime; servers are started one after the other (startup time adds up); one failing server stops the startup, there is no option to start without it; duplicate tool names are rejected, not prefixed; tools are discovered once (no `tools/list_changed` handling); text and structured results only; schema keywords Gemini may not support are not filtered (the server enforces them anyway); the data is a static sample catalogue.
 
@@ -758,14 +768,17 @@ LangChain and LangGraph come after the fundamentals were implemented manually, t
   - Stage 9.5 (revised): Multiple MCP servers and LangChain's MCP adapter. The original plan was to replace GameAgent's MCP client with LangChain's MCP adapter (`@langchain/mcp-adapters`). With one server, the existing client on the official MCP SDK is small and simple, so the migration alone would add a dependency (the adapter requires `@langchain/langgraph`) without a clear benefit. The revised plan first adds a second server and connects both manually, then decides with evidence whether the adapter is worth it:
     - 9.5.1: MCP adapter fundamentals. Completed.
     - 9.5.2: a second standalone MCP server, `game-reviews-mcp-server` (see [MCP server](#mcp-server)). Completed.
-    - 9.5.3: integrate both servers with the existing MCP SDK client (see [MCP integration](#mcp-integration)). Implemented, awaiting review.
-    - 9.5.4: evaluate the complexity of manual multi-server integration.
-    - 9.5.5: evaluate LangChain's MCP adapter and migrate only if justified.
-    - 9.5.6: compare the implementations, validate and merge.
-  - The comparison covers: adding servers, connection configuration and lifecycle, discovery and registration across servers, duplicate tool names, failure isolation (today one failing server stops startup), timeouts and cancellation, structured results, error handling and logging, code complexity, dependencies and framework coupling. Also open: tool schemas outside Gemini's `parameters` subset (see [LangChain tool calling](#tool-calling)).
+    - 9.5.3: integrate both servers with the existing MCP SDK client (see [MCP integration](#mcp-integration)). Completed.
+    - 9.5.4: evaluate the complexity of manual multi-server integration (+64 production code lines; a new server is about 7 lines in two files). Completed.
+    - 9.5.5: evaluate LangChain's MCP adapter 2.0.3. Not adopted: see [LangChain MCP adapter evaluation](#mcp-integration). Completed.
+    - 9.5.6: comparison, validation and merge. Completed.
+  - Stage 9.5 status: **completed** (Multi-Server MCP Integration and Adapter Evaluation).
+  - Next: **9.6 — Context Engineering and Token Accounting** with LangChain.
+  - Deferred: 9.7 (agent orchestration and middleware concepts) moves to Stage 10, so the agent loop is migrated once, to LangGraph, instead of twice in a row.
 - **10 — LangGraph.**
   - Learning objectives: graphs, nodes, edges, state, checkpoints and execution control.
   - Minimum deliverable: the agent loop on LangGraph, compared with the manual `AgentExecutor` (limits, deadline, token accounting).
+  - Also covers the agent orchestration and middleware concepts deferred from Stage 9.7. LangChain's MCP adapter can be reconsidered here (it requires LangGraph), if a newer version addresses the limitations found in Stage 9.5.5.
   - Optional: compare with Spring AI and enterprise agent platforms.
 
 ### Phase V — Memory, Knowledge and Agent Architecture
