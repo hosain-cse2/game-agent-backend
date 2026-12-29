@@ -4,6 +4,7 @@ import type { Logger } from '../../core/logging/logger'
 import type { ExternalTool } from '../../features/tools/tool.registry'
 import { ToolError } from '../../features/tools/tool.registry'
 import type { JsonValue } from '../llm/llm.types'
+import { isJsonValue } from '../llm/llm.types'
 
 // Upper limit for one call. The run's deadline signal can end it sooner, so the
 // effective limit is min(10 s, time left in the run).
@@ -11,13 +12,6 @@ export const MCP_TOOL_TIMEOUT_MS = 10_000
 
 // Tool error texts come from the server; long ones are cut so they can't flood the context.
 const MAX_ERROR_TEXT = 500
-
-const isJsonValue = (value: unknown): value is JsonValue => {
-    if (value === null || ['string', 'boolean'].includes(typeof value)) return true
-    if (typeof value === 'number') return Number.isFinite(value)
-    if (Array.isArray(value)) return value.every(isJsonValue)
-    return typeof value === 'object' && Object.values(value).every(isJsonValue)
-}
 
 // The text of a result, or undefined if it has no content or any non-text content
 // (images, audio and resources aren't supported yet).

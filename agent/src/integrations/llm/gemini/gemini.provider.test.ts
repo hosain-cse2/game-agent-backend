@@ -181,7 +181,7 @@ describe('createGeminiProvider', () => {
             modelVersion: 'gemini-test-model-001',
         })
 
-        it('declares tools natively and maps every tool choice to a Gemini mode', async (t) => {
+        it('declares tools through bindTools and maps every tool choice to a Gemini mode', async (t) => {
             for (const [toolChoice, mode] of [
                 ['auto', 'AUTO'],
                 ['required', 'ANY'],
@@ -194,13 +194,94 @@ describe('createGeminiProvider', () => {
                             {
                                 name: 'calculate',
                                 description: 'Calculates.',
-                                parametersJsonSchema: TOOL.parameters,
+                                parameters: TOOL.parameters,
                             },
                         ],
                     },
                 ])
                 assert.deepEqual(body.toolConfig, { functionCallingConfig: { mode } })
             }
+        })
+
+        it("leaves the tool choice to Gemini's default (AUTO) when none is given", async (t) => {
+            const body = await sentBody(t, { tools: [TOOL] })
+            assert.equal('toolConfig' in body, false)
+        })
+
+        it('binds local and MCP JSON Schemas together, keeping order and constraints', async (t) => {
+            // As the registry builds them: context first, from Zod and from an MCP server.
+            const context = { type: 'string', description: 'What this call is for.' }
+            const local = {
+                name: 'calculate',
+                description: 'Calculates.',
+                parameters: {
+                    type: 'object',
+                    properties: {
+                        context,
+                        operation: { type: 'string', enum: ['add', 'subtract'] },
+                        numbers: {
+                            type: 'array',
+                            items: { type: 'number' },
+                            minItems: 2,
+                            maxItems: 100,
+                            description: 'The numbers.',
+                        },
+                    },
+                    required: ['context', 'operation', 'numbers'],
+                    additionalProperties: false,
+                },
+            }
+            const mcp = {
+                name: 'searchGames',
+                description: 'Searches games.',
+                parameters: {
+                    type: 'object',
+                    properties: {
+                        context,
+                        genre: { type: 'string', minLength: 1, description: 'Genre.' },
+                        limit: { type: 'integer', minimum: 1, maximum: 10 },
+                    },
+                    required: ['context', 'genre', 'limit'],
+                },
+            }
+
+            const body = await sentBody(t, { tools: [local, mcp], toolChoice: 'auto' })
+
+            // Gemini's `parameters` keep every constraint these tools use; only
+            // keywords Gemini doesn't support, such as additionalProperties, are dropped.
+            const { additionalProperties: _dropped, ...localParameters } = local.parameters
+            assert.deepEqual(body.tools, [
+                {
+                    functionDeclarations: [
+                        { ...local, parameters: localParameters },
+                        { ...mcp, parameters: mcp.parameters },
+                    ],
+                },
+            ])
+            const [declaration] = (
+                body.tools as { functionDeclarations: { parameters: { properties: object } }[] }[]
+            )[0].functionDeclarations
+            assert.deepEqual(Object.keys(declaration.parameters.properties), [
+                'context',
+                'operation',
+                'numbers',
+            ])
+        })
+
+        it('fails before sending anything for a schema Gemini cannot express', async (t) => {
+            const fetchMock = mockFetch(t, jsonResponse(successBody))
+            const tools = [
+                {
+                    name: 'linked',
+                    description: 'Uses a reference.',
+                    parameters: { type: 'object', properties: { a: { $ref: '#/$defs/a' } } },
+                },
+            ]
+            await assert.rejects(
+                provider().generate({ ...REQUEST, tools }),
+                (error: unknown) => !(error instanceof LlmError) && /\$ref/.test(String(error)),
+            )
+            assert.equal(fetchMock.mock.callCount(), 0)
         })
 
         it('sends neither tools nor toolConfig without tools', async (t) => {

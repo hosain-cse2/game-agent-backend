@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { tool } from '@langchain/core/tools'
 import type { CallToolResult } from '@modelcontextprotocol/server'
 import { InMemoryTransport, McpServer } from '@modelcontextprotocol/server'
 import { z } from 'zod'
@@ -347,7 +348,9 @@ describe('connectMcpTools', () => {
                 serverClosed = true
             }
             const registry = createToolRegistry()
-            registry.register({ ...calculatorTool, name: 'greet' })
+            registry.register(
+                tool(() => 'Hi', { name: 'greet', description: 'Greets.', schema: z.object({}) }),
+            )
             const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
             await server.connect(serverTransport)
 

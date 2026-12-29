@@ -1,4 +1,5 @@
 import { AIMessage, HumanMessage, SystemMessage, ToolMessage } from '@langchain/core/messages'
+import type { ToolDefinition } from '@langchain/core/language_models/base'
 import type { BaseMessage } from '@langchain/core/messages'
 import { ChatGoogle } from '@langchain/google/node'
 import { z } from 'zod'
@@ -10,6 +11,7 @@ import type {
     LlmRequest,
     LlmResponse,
     LlmToolCallMessage,
+    LlmToolDefinition,
     TokenUsage,
 } from '../llm.types'
 import { getToolCalls } from '../llm.types'
@@ -99,21 +101,15 @@ const toCallOptions = (request: LlmRequest, signal: AbortSignal) => ({
     signal,
     temperature: request.temperature,
     maxOutputTokens: request.maxOutputTokens,
-    // Native Gemini declarations, so the JSON Schema (e.g. from an MCP server)
-    // reaches Gemini unchanged instead of being converted by LangChain.
-    ...(request.tools !== undefined &&
-        request.tools.length > 0 && {
-            tools: [
-                {
-                    functionDeclarations: request.tools.map((tool) => ({
-                        name: tool.name,
-                        description: tool.description,
-                        parametersJsonSchema: tool.parameters,
-                    })),
-                },
-            ],
-            tool_choice: request.toolChoice,
-        }),
+})
+
+// A provider-independent definition in LangChain's generic (OpenAI-style) tool
+// format. bindTools() turns it into a Gemini function declaration, reducing the
+// JSON Schema to what Gemini's `parameters` accept: unsupported keywords are
+// dropped, and a $ref or a union type makes the request fail (see README).
+const toLangChainTool = (tool: LlmToolDefinition): ToolDefinition => ({
+    type: 'function',
+    function: { name: tool.name, description: tool.description, parameters: tool.parameters },
 })
 
 // ---- Response mapping: LangChain AIMessage → provider-independent ----
@@ -275,6 +271,14 @@ export const createGeminiProvider = ({ apiKey, model }: GeminiProviderConfig): L
         streaming: false,
     })
 
+    // Without tools, the request is exactly as before tool calling.
+    const withTools = (request: LlmRequest) =>
+        request.tools === undefined || request.tools.length === 0
+            ? chatModel
+            : chatModel.bindTools(request.tools.map(toLangChainTool), {
+                  tool_choice: request.toolChoice,
+              })
+
     const generate = async (request: LlmRequest): Promise<LlmResponse> => {
         // One signal covers the whole exchange: connecting, waiting and reading the body.
         // The caller's signal (e.g. an overall deadline) can end it earlier.
@@ -289,7 +293,7 @@ export const createGeminiProvider = ({ apiKey, model }: GeminiProviderConfig): L
             // LangChain does not check the signal before sending, so a deadline
             // that has already passed never reaches Gemini.
             signal.throwIfAborted()
-            message = await chatModel.invoke(messages, toCallOptions(request, signal))
+            message = await withTools(request).invoke(messages, toCallOptions(request, signal))
         } catch (error) {
             throw toLlmError(error, signal)
         }

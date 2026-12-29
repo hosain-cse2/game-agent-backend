@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { tool } from '@langchain/core/tools'
 import { z } from 'zod'
 import { HttpError } from '../../core/errors/http-error'
 import { LlmError } from '../../integrations/llm/llm.errors'
@@ -88,36 +89,44 @@ const setup = ({
     const executed: string[] = []
     const tools = createToolRegistry()
     if (withTools) {
-        tools.register({
-            ...calculatorTool,
-            execute: (input) => {
-                executed.push(input.numbers.join('+'))
-                return calculatorTool.execute(input)
-            },
-        })
-        tools.register({
-            name: 'big',
-            description: 'Returns a long text.',
-            inputSchema: z.object({ size: z.int() }),
-            execute: ({ size }) => 'x'.repeat(size),
-        })
-        tools.register({
-            name: 'fail',
-            description: 'Always fails.',
-            inputSchema: z.object({}),
-            execute: () => {
-                throw new ToolError('Service unavailable')
-            },
-        })
-        tools.register({
-            name: 'slow',
-            description: 'Takes a while.',
-            inputSchema: z.object({ ms: z.int() }),
-            execute: async ({ ms }) => {
-                await new Promise((resolve) => setTimeout(resolve, ms))
-                return 'done'
-            },
-        })
+        // The real calculator, recording what it was asked to compute.
+        tools.register(
+            tool(
+                (input) => {
+                    executed.push(input.numbers.join('+'))
+                    return calculatorTool.invoke(input)
+                },
+                {
+                    name: calculatorTool.name,
+                    description: calculatorTool.description,
+                    schema: calculatorTool.schema,
+                },
+            ),
+        )
+        tools.register(
+            tool(({ size }) => 'x'.repeat(size), {
+                name: 'big',
+                description: 'Returns a long text.',
+                schema: z.object({ size: z.int() }),
+            }),
+        )
+        tools.register(
+            tool(
+                () => {
+                    throw new ToolError('Service unavailable')
+                },
+                { name: 'fail', description: 'Always fails.', schema: z.object({}) },
+            ),
+        )
+        tools.register(
+            tool(
+                async ({ ms }) => {
+                    await new Promise((resolve) => setTimeout(resolve, ms))
+                    return 'done'
+                },
+                { name: 'slow', description: 'Takes a while.', schema: z.object({ ms: z.int() }) },
+            ),
+        )
     }
     const logs: unknown[][] = []
     const debugLogs: [string, Readonly<Record<string, unknown>>][] = []

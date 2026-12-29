@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { tool, ToolInputParsingException } from '@langchain/core/tools'
 import { z } from 'zod'
-import type { ExternalTool, Tool } from './tool.registry'
+import type { ExternalTool } from './tool.registry'
 import { createToolRegistry, ToolError } from './tool.registry'
 
 // Same text as the registry's context parameter description.
@@ -11,12 +12,10 @@ const CONTEXT_DESCRIPTION =
     'It is kept with the result for your final answer. Do not include reasoning steps.'
 
 const echoSchema = z.object({ text: z.string().describe('What to repeat') })
-const echoTool: Tool<typeof echoSchema> = {
-    name: 'echo',
-    description: 'Repeats the text.',
-    inputSchema: echoSchema,
-    execute: ({ text }) => text,
-}
+const echo = (name = 'echo') =>
+    tool(({ text }) => text, { name, description: 'Repeats the text.', schema: echoSchema })
+const echoTool = echo()
+const noSignal = () => new AbortController().signal
 
 describe('createToolRegistry', () => {
     it('registers a tool and finds it by name', () => {
@@ -39,19 +38,20 @@ describe('createToolRegistry', () => {
     it('rejects names that providers would not accept', () => {
         const registry = createToolRegistry()
         for (const name of ['', 'has space', 'dot.name', 'x'.repeat(65)]) {
-            assert.throws(() => registry.register({ ...echoTool, name }), /Invalid tool name/)
+            assert.throws(() => registry.register(echo(name)), /Invalid tool name/)
         }
     })
 
     it('generates definitions from the Zod input schema, with the shared context first', () => {
         const registry = createToolRegistry()
         registry.register(echoTool)
-        registry.register({
-            name: 'repeat',
-            description: 'Repeats the text n times.',
-            inputSchema: z.object({ text: z.string(), times: z.int().default(1) }),
-            execute: ({ text, times }) => text.repeat(times),
-        })
+        registry.register(
+            tool(({ text, times }) => text.repeat(times), {
+                name: 'repeat',
+                description: 'Repeats the text n times.',
+                schema: z.object({ text: z.string(), times: z.int().default(1) }),
+            }),
+        )
 
         const [echo, repeat] = registry.definitions()
         const context = (echo.parameters.properties as Record<string, unknown>).context
@@ -88,7 +88,9 @@ describe('createToolRegistry', () => {
 
     it('adds the context to tools without arguments too', () => {
         const registry = createToolRegistry()
-        registry.register({ ...echoTool, inputSchema: z.object({}), execute: () => null })
+        registry.register(
+            tool(() => null, { name: 'ping', description: 'Pings.', schema: z.object({}) }),
+        )
         assert.deepEqual(registry.definitions()[0].parameters.required, ['context'])
     })
 
@@ -96,33 +98,29 @@ describe('createToolRegistry', () => {
         const registry = createToolRegistry()
         assert.throws(
             () =>
-                registry.register({
-                    ...echoTool,
-                    inputSchema: z.object({ context: z.string() }),
-                    execute: () => null,
-                }),
+                registry.register(
+                    tool(() => null, {
+                        name: 'note',
+                        description: 'Notes.',
+                        schema: z.object({ context: z.string() }),
+                    }),
+                ),
             /cannot have its own "context" argument/,
         )
     })
 
-    it('rejects input schemas that are not objects or cannot be converted', () => {
+    // A schema that is not an object is a type error: LocalTool requires z.object().
+    it('rejects input schemas that cannot be converted', () => {
         const registry = createToolRegistry()
         assert.throws(
             () =>
-                registry.register({
-                    ...echoTool,
-                    inputSchema: z.string(),
-                    execute: (text) => text,
-                }),
-            /must be an object/,
-        )
-        assert.throws(
-            () =>
-                registry.register({
-                    ...echoTool,
-                    inputSchema: z.object({ at: z.date() }),
-                    execute: () => null,
-                }),
+                registry.register(
+                    tool(() => null, {
+                        name: 'at',
+                        description: 'Takes a date.',
+                        schema: z.object({ at: z.date() }),
+                    }),
+                ),
             /cannot be converted to JSON Schema/,
         )
     })
@@ -130,19 +128,30 @@ describe('createToolRegistry', () => {
     describe('context', () => {
         // A strict schema fails if the context ever reached the tool's input.
         const registry = createToolRegistry()
-        registry.register({
-            name: 'strict_echo',
-            description: 'Repeats the text.',
-            inputSchema: z.strictObject({ text: z.string() }),
-            execute: ({ text }) => text,
-        })
-        const tool = registry.get('strict_echo')
-        assert.ok(tool)
+        let runs = 0
+        registry.register(
+            tool(
+                ({ text }) => {
+                    runs += 1
+                    return text
+                },
+                {
+                    name: 'strict_echo',
+                    description: 'Repeats the text.',
+                    schema: z.strictObject({ text: z.string() }),
+                },
+            ),
+        )
+        const strictEcho = registry.get('strict_echo')
+        assert.ok(strictEcho)
 
         it('accepts a call with context and removes it before the tool runs', async () => {
-            const validation = await tool.validate({ context: 'Repeat the greeting', text: 'hi' })
+            const validation = await strictEcho.validate({
+                context: 'Repeat the greeting',
+                text: 'hi',
+            })
             assert.ok(validation.success)
-            assert.equal(await validation.execute(new AbortController().signal), 'hi')
+            assert.equal(await validation.execute(noSignal()), 'hi')
         })
 
         const invalid: [string, unknown][] = [
@@ -153,45 +162,88 @@ describe('createToolRegistry', () => {
         ]
         for (const [name, args] of invalid) {
             it(`rejects a ${name} context`, async () => {
-                const validation = await tool.validate(args)
+                const validation = await strictEcho.validate(args)
                 assert.ok(!validation.success)
                 assert.match(validation.message, /context/)
             })
         }
 
-        it('reports context and argument errors together', async () => {
-            const validation = await tool.validate({ text: 5 })
+        // The tool's own arguments are checked by LangChain when it runs, so with an
+        // invalid context they are not checked at all: the tool never runs.
+        it('reports only the context error when the other arguments are invalid too', async () => {
+            const before = runs
+            const validation = await strictEcho.validate({ text: 5 })
             assert.ok(!validation.success)
             assert.match(validation.message, /context/)
-            assert.match(validation.message, /text/)
+            assert.doesNotMatch(validation.message, /at text/)
+            assert.equal(runs, before)
         })
 
         it('rejects arguments that are not an object', async () => {
             for (const args of ['hi', null, ['hi'], undefined]) {
-                const validation = await tool.validate(args)
+                const validation = await strictEcho.validate(args)
                 assert.ok(!validation.success)
             }
         })
     })
 
-    it('validates arguments with the original schema and runs with the parsed input', async () => {
+    describe('running a local tool through LangChain', () => {
         const registry = createToolRegistry()
-        registry.register({
-            name: 'double',
-            description: 'Doubles a number given as text.',
-            inputSchema: z.object({ value: z.string().transform(Number) }),
-            execute: ({ value }) => value * 2,
+        let runs = 0
+        registry.register(
+            tool(
+                ({ value }) => {
+                    runs += 1
+                    return value * 2
+                },
+                {
+                    name: 'double',
+                    description: 'Doubles a number given as text.',
+                    schema: z.object({ value: z.string().transform(Number) }),
+                },
+            ),
+        )
+        registry.register(
+            tool(() => new Date(0), { name: 'date', description: 'A date.', schema: z.object({}) }),
+        )
+        const double = registry.get('double')
+        assert.ok(double)
+
+        it('validates arguments with the original schema and runs with the parsed input', async () => {
+            const valid = await double.validate({ context: 'Double 21', value: '21' })
+            assert.ok(valid.success)
+            assert.equal(await valid.execute(noSignal()), 42)
         })
-        const tool = registry.get('double')
-        assert.ok(tool)
 
-        const valid = await tool.validate({ context: 'Double 21', value: '21' })
-        assert.ok(valid.success)
-        assert.equal(await valid.execute(new AbortController().signal), 42)
+        it('rejects invalid arguments without running the tool', async () => {
+            const before = runs
+            const validation = await double.validate({ context: 'Double 21', value: 21 })
+            assert.ok(validation.success)
+            await assert.rejects(validation.execute(noSignal()), (error: unknown) => {
+                assert.ok(error instanceof ToolInputParsingException)
+                assert.match(error.message, /value/)
+                return true
+            })
+            assert.equal(runs, before)
+        })
 
-        const invalid = await tool.validate({ context: 'Double 21', value: 21 })
-        assert.ok(!invalid.success)
-        assert.match(invalid.message, /value/)
+        it('does not start the tool when the deadline signal has fired', async () => {
+            const before = runs
+            const validation = await double.validate({ context: 'Double 21', value: '21' })
+            assert.ok(validation.success)
+            await assert.rejects(validation.execute(AbortSignal.abort()))
+            assert.equal(runs, before)
+        })
+
+        it('rejects a result that is not JSON', async () => {
+            const validation = await registry.get('date')?.validate({ context: 'Get a date' })
+            assert.ok(validation?.success)
+            await assert.rejects(validation.execute(noSignal()), (error: unknown) => {
+                assert.ok(error instanceof ToolError)
+                assert.equal(error.message, 'The tool returned an invalid result.')
+                return true
+            })
+        })
     })
 
     describe('external tools', () => {
@@ -288,7 +340,7 @@ describe('createToolRegistry', () => {
 
         it('rejects duplicate names, also across local and external tools', () => {
             const registry = createToolRegistry()
-            registry.register(echoTool)
+            registry.register(echo())
             assert.throws(
                 () => registry.registerExternal(external({ name: 'echo' })),
                 /already registered/,
@@ -312,11 +364,15 @@ describe('createToolRegistry', () => {
                     },
                 }),
             )
-            const tool = registry.get('searchGames')
-            assert.ok(tool)
+            const searchGames = registry.get('searchGames')
+            assert.ok(searchGames)
 
             // Tool-specific arguments are not validated here, even when wrong.
-            const valid = await tool.validate({ context: 'Find RPGs', genre: 'RPG', limit: 'many' })
+            const valid = await searchGames.validate({
+                context: 'Find RPGs',
+                genre: 'RPG',
+                limit: 'many',
+            })
             assert.ok(valid.success)
             const signal = new AbortController().signal
             assert.deepEqual(await valid.execute(signal), {
@@ -325,7 +381,7 @@ describe('createToolRegistry', () => {
             assert.equal(receivedSignal, signal)
 
             for (const args of [{ genre: 'RPG' }, { context: '  ', genre: 'RPG' }, 'RPG']) {
-                const invalid = await tool.validate(args)
+                const invalid = await searchGames.validate(args)
                 assert.ok(!invalid.success)
             }
         })
@@ -337,10 +393,7 @@ describe('createToolRegistry', () => {
             )
             const valid = await registry.get('searchGames')?.validate({ context: 'Try' })
             assert.ok(valid?.success)
-            await assert.rejects(
-                Promise.resolve(valid.execute(new AbortController().signal)),
-                /Server says no/,
-            )
+            await assert.rejects(valid.execute(noSignal()), /Server says no/)
         })
     })
 })

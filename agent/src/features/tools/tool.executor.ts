@@ -1,3 +1,4 @@
+import { ToolInputParsingException } from '@langchain/core/tools'
 import type { LlmToolCall, LlmToolOutput, LlmToolResult } from '../../integrations/llm/llm.types'
 import type { ToolRegistry } from './tool.registry'
 import { ToolError } from './tool.registry'
@@ -40,6 +41,11 @@ export const executeToolCall = async (
         }
         return answer({ result: await validation.execute(deadline) })
     } catch (error) {
+        // A local tool's arguments are validated by LangChain when it runs. The
+        // message lists the schema errors only, never the arguments themselves.
+        if (error instanceof ToolInputParsingException) {
+            return answer({ error: { code: 'invalid_arguments', message: error.message } })
+        }
         const message = error instanceof ToolError ? error.message : 'The tool failed unexpectedly.'
         return answer({ error: { code: 'execution_failed', message } })
     }

@@ -2,7 +2,7 @@
 
 > A learning-first agentic AI backend for intelligent game discovery and personalized gaming assistance.
 
-**Status:** Stage 8 (MCP) completed; Stage 9 (LangChain) in progress: 9.2 and 9.3 completed, next 9.4 (LangChain Tool Calling) — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP server | **Language:** TypeScript
+**Status:** Stage 8 (MCP) completed; Stage 9 (LangChain) in progress: 9.2, 9.3 and 9.4 (LangChain Tool Calling) completed; next: 9.5 (LangChain MCP Integration) — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP server | **Language:** TypeScript
 
 ## 1. Project vision
 
@@ -31,7 +31,7 @@ The initial target is a small end-to-end prototype within one week of focused le
 
 **Implemented today:** a React chat UI (separate repository) talks to `POST /api/chat`, which answers multi-turn conversations with Gemini through a provider-independent `LlmProvider`. Conversation history and cumulative token usage are server-owned and kept **in memory**; each request sends only the newest complete turns that fit an estimated input token budget. The model can call a local tool (`calculate`) and, when `GAME_MCP_SERVER_PATH` is set, the tools of the standalone MCP server (`searchGames`) inside a bounded agent loop: up to 5 inferences, 10 executed tool calls and 50 seconds per message. Requests and LLM responses are validated at runtime, and failures map to safe, classified error responses.
 
-**Not implemented yet:** summarization, retries, structured output (removed as unused in Stage 9.3; planned for Stage 13), real game data (the MCP server uses a static sample catalogue), AI frameworks beyond the LangChain chat model that the Gemini provider uses, persistence, memory, RAG, authentication and deployment. The remaining stages are listed in the [roadmap](#10-learning-and-implementation-roadmap).
+**Not implemented yet:** summarization, retries, structured output (removed as unused in Stage 9.3; planned for Stage 13), real game data (the MCP server uses a static sample catalogue), AI frameworks beyond LangChain's chat model and tool abstractions (`tool()`, `bindTools()`), persistence, memory, RAG, authentication and deployment. The remaining stages are listed in the [roadmap](#10-learning-and-implementation-roadmap).
 
 ## 3. Learning objectives and philosophy
 
@@ -81,7 +81,7 @@ flowchart LR
         ROUTE --> SVC["ChatService<br/>server-owned history<br/>per-conversation in-flight guard"]
         SVC -->|"stored history +<br/>user message"| AGT["AgentExecutor<br/>bounded tool loop<br/>limits, deadline, metrics"]
         AGT <-->|"full history in,<br/>selected context out<br/>(before every inference)"| CTXSEL["selectContext()<br/>token budget, sliding window<br/>pure function"]
-        AGT -->|"tool calls"| TOOLS["Tool registry + executor<br/>local: Zod-validated<br/>external: context checked here"]
+        AGT -->|"tool calls"| TOOLS["Tool registry + executor<br/>local: LangChain tool(), Zod-validated by invoke()<br/>external: context checked here"]
         TOOLS -->|"external tools"| MCPC["MCP client<br/>integrations/mcp<br/>one connection, discovered at startup"]
         CTXSEL --> EST["Token estimator<br/>local, approximate"]
         SVC -->|"addTurnUsage()"| USAGE["Cumulative ConversationUsage<br/>pure function, no service"]
@@ -208,7 +208,7 @@ The MCP server owns game-provider integration and tool input/output validation. 
 | CORS                 | `cors` middleware, origin from `CORS_ORIGIN`                                                                              | In use                                                                  |
 | Quality              | ESLint, type-aware linting, Prettier, TypeScript                                                                          | In use                                                                  |
 | Testing              | Node's built-in `node:test`, run through `tsx`                                                                            | In use                                                                  |
-| AI frameworks        | LangChain and LangGraph (TypeScript)                                                                                      | LangChain chat model in use (Stage 9.2); the rest planned (Stages 9–10) |
+| AI frameworks        | LangChain and LangGraph (TypeScript)                                                                                      | LangChain chat model (Stage 9.2) and tools (Stage 9.4) in use; the rest planned (Stages 9–10) |
 | MCP                  | Official TypeScript MCP SDK v2 (`@modelcontextprotocol/server` and `/client`), stdio transport                            | In use (server and client)                                              |
 | Persistence          | PostgreSQL                                                                                                                | Proposed; finalize when needed                                          |
 | Vector storage       | pgvector                                                                                                                  | Proposed; finalize with RAG                                             |
@@ -264,9 +264,9 @@ game-agent-backend/
 │   │   │   │   ├── agent.executor.ts       # createAgentExecutor(): bounded loop, limits, deadline, metrics
 │   │   │   │   └── agent.executor.test.ts
 │   │   │   └── tools/
-│   │   │       ├── tool.registry.ts        # createToolRegistry(): local (Zod) and external (JSON Schema) tools
-│   │   │       ├── tool.executor.ts        # executeToolCalls(): validate, run, controlled results
-│   │   │       └── calculator.tool.ts      # The "calculate" tool (add, subtract, multiply, divide)
+│   │   │       ├── tool.registry.ts        # createToolRegistry(): local (LangChain tool()) and external (JSON Schema) tools
+│   │   │       ├── tool.executor.ts        # executeToolCalls(): check context, run, controlled results
+│   │   │       └── calculator.tool.ts      # The "calculate" LangChain tool (add, subtract, multiply, divide)
 │   │   ├── integrations/
 │   │   │   ├── mcp/
 │   │   │   │   ├── mcp.connection.ts   # createStdioTransport(), connectMcpTools(): connect, discover, register
@@ -339,7 +339,7 @@ Added in Stage 6. The model can ask the backend to run a tool through Gemini's n
 
 Tool calls are run by the agent loop (see [Agent loop](#agent-loop)). Tool calls and results are never stored in the conversation.
 
-**Tool registry and validation** (`features/tools`). Tools are registered once in `index.ts`. Each has a name, a description, a Zod input schema and an `execute` function. The schema validates the model's arguments, types `execute` and generates the JSON Schema sent to the model (`io: 'input'`, without `$schema`). Duplicate names, schemas that aren't objects or can't be converted, and tools with their own `context` argument fail at startup. Tools are provider-independent: they never see Gemini structures.
+**Tool registry and validation** (`features/tools`). Tools are registered once in `index.ts`. Since Stage 9.4, a local tool is a LangChain tool made with `tool()` (`@langchain/core/tools`): a name, a description, a Zod object schema and a function. The registry generates the JSON Schema sent to the model from that schema (`z.toJSONSchema`, `io: 'input'`, without `$schema`), and runs the tool with `tool.invoke()`, which validates the model's arguments against the schema before the function runs. Duplicate names, schemas that can't be converted, and tools with their own `context` argument fail at startup; a schema that isn't a `z.object()` is a type error. Tools are provider-independent: they never see Gemini structures.
 
 **Tool-call context.** The registry adds a required `context` string to **every** tool's parameters: a short statement of the call's purpose, the selected items, which value belongs to which item, and any assumptions or estimates. The registry validates it (non-empty after trimming) and removes it before the tool runs, so tools never handle it. It exists because each later inference sees only what earlier ones wrote: the tool call, with its context, followed by the result. The context is not repeated in the result. Example:
 
@@ -351,11 +351,28 @@ Tool calls are run by the agent loop (see [Agent loop](#agent-loop)). Tool calls
 }
 ```
 
-**Failures are data for the model.** An unknown tool, invalid arguments (including a missing context) or a failing tool becomes an error result (`unknown_tool`, `invalid_arguments`, `execution_failed`), and the model then answers the user. Only a `ToolError`'s message is passed on; any other error becomes "The tool failed unexpectedly."
+**Failures are data for the model.** An unknown tool, invalid arguments (including a missing context) or a failing tool becomes an error result (`unknown_tool`, `invalid_arguments`, `execution_failed`), and the model then answers the user. Only a `ToolError`'s message is passed on; any other error becomes "The tool failed unexpectedly." A local tool's invalid arguments arrive as LangChain's `ToolInputParsingException`; its message (`Received tool input did not match expected schema`, followed by Zod's errors, never the arguments) becomes the `invalid_arguments` message. A local tool's result must be JSON (plain objects, arrays, strings, finite numbers, booleans, `null`); anything else becomes "The tool returned an invalid result."
 
 **`calculate`** adds, subtracts, multiplies or divides a list of 2–100 numbers, left to right, rejecting division by zero and non-finite values. Its description allows numbers given by the user, retrieved from external sources or determined by the model, and asks the model not to present estimates as verified facts.
 
-**Gemini.** Tools are passed to LangChain as native Gemini `functionDeclarations` with `parametersJsonSchema`, so their JSON Schemas (including MCP ones) reach Gemini unchanged; LangChain maps the choice to Gemini's mode (`auto → AUTO`, `required → ANY`, `none → NONE`). The model's tool-call turn is sent back unchanged: the LangChain `AIMessage` is kept as opaque `providerState`, so thought signatures, call ids and part order are preserved. In `parts`, text comes before the tool calls. Each result becomes a `ToolMessage` linked to its call by id; Gemini receives it as `{ result: "<JSON string>" }`, all results of a turn in one content, in call order. When Gemini omits a call id, LangChain generates one (`lc-tool-call-…`) and never sends it back. Function-call turns without text are valid.
+**Gemini.** Since Stage 9.4, the provider binds the tools with LangChain's `bindTools()`, passing each provider-independent definition in LangChain's generic (OpenAI-style) tool format with the tool choice. LangChain turns them into Gemini `functionDeclarations` with `parameters` (Gemini's OpenAPI-based schema subset) and maps the choice to Gemini's mode (`auto → AUTO`, `required → ANY`, `none → NONE`). Requests without tools are not bound and stay exactly as before. The model's tool-call turn is sent back unchanged: the LangChain `AIMessage` is kept as opaque `providerState`, so thought signatures, call ids and part order are preserved. In `parts`, text comes before the tool calls. Each result becomes a `ToolMessage` linked to its call by id; Gemini receives it as `{ result: "<JSON string>" }`, all results of a turn in one content, in call order. When Gemini omits a call id, LangChain generates one (`lc-tool-call-…`) and never sends it back. Function-call turns without text are valid.
+
+**LangChain tool calling (Stage 9.4).** Replaced by LangChain: the hand-written `Tool` type (now `tool()`), the registry's own argument validation (now `tool.invoke()`) and the hand-built Gemini declarations (now `bindTools()`). Kept on purpose:
+
+- **The JSON Schema generation**: LangChain's `toJsonSchema()` would mark fields that have a default as required, so the model would have to send them.
+- **The `context` argument**: the registry still adds it to every definition, checks it and removes it before the tool runs, for local and MCP tools alike (one shared check).
+- **The agent loop, executor and error codes**: limits, deadline, batch rejection, token accounting and logging are unchanged. LangChain's tool runner and `createAgent()` are not used (LangGraph is Stage 10).
+- **The MCP tools**: still `ExternalTool`s with their own validation on the server; their migration is Stage 9.5 (LangChain MCP Integration).
+
+How a local tool is run: the registry calls `tool.invoke()` with a LangChain `ToolCall` that has **no id**, so LangChain returns the tool's own value instead of a `ToolMessage`, and checks at runtime that it is JSON (LangChain types tool output as `any`). The deadline signal is passed as the `signal` option: LangChain rejects a call whose signal has already fired without running the tool.
+
+Behavioral differences and limitations:
+
+- **Schemas reach Gemini reduced to its subset.** `bindTools()` keeps only the keywords Gemini's `parameters` support (`type`, `properties`, `required`, `enum`, `items`, `minimum`/`maximum`, `minLength`, `minItems`/`maxItems`, `description`, `anyOf`, …) and drops the rest (`additionalProperties`, `$schema`, `const`, `oneOf`, …). For `calculate` and `searchGames` nothing is lost: every constraint they use is supported, and property order (`context` first) is kept. A schema with `$ref` or a union type (`"type": ["string", "number"]`) makes every request with that tool fail before anything is sent; the current tools have neither. Previously the provider sent `parametersJsonSchema`, which passed any JSON Schema unchanged. Open for Stage 9.5: MCP servers can publish arbitrary JSON Schema, so how to handle schemas outside this subset (reject such a tool at registration, simplify the schema, or send it as `parametersJsonSchema`) is to be investigated there.
+- **A missing context is now reported on its own.** The tool's own arguments are validated by LangChain when it runs, so when the context is invalid they are not checked: the model gets the context error first and any argument errors on its next call. Previously both were reported together.
+- **Argument error messages** start with LangChain's line "Received tool input did not match expected schema", followed by the same Zod errors as before.
+
+**Live validation (2026-12-28, Stage 9.4, `gemini-3.5-flash-lite`).** Four chat requests (`POST /api/chat`), all HTTP 200, which made **8 Gemini inferences** in total (1 + 2 + 2 + 3: each tool round adds one), with tool execution confirmed by the debug logs (`LOG_LEVEL=debug`): a greeting answered without tool calls (1 inference); "1234.5 multiplied by 3" → `calculate multiply [1234.5, 3]` → `3703.5` (2 inferences, 1 tool round); Puzzle games → `searchGames {genre: "Puzzle", limit: 3}` (MCP) → three catalogue games, named with their catalogue prices (2 inferences, 1 tool round); two RPGs and their total → `searchGames {genre: "RPG", limit: 2}`, then, in a second tool round, `calculate add [59.99, 29.99]` → `89.98` (3 inferences, 2 tool rounds). Gemini sent its own call ids (`call_…`), each result was linked to its call, and the unchanged model turns (with thought signatures) were accepted in later rounds.
 
 **Budget.** The tool definitions, tool calls and results count as mandatory context, estimated from their serialized JSON (including provider state, so on the high side). See [Agent loop](#agent-loop) for what happens when they no longer fit.
 
@@ -483,7 +500,7 @@ Added in Stage 8 (8.6 integration, 8.7 review). GameAgent is an MCP **client**: 
   "required": ["context", "genre", "limit"] }
 ```
 
-**Validation: local vs external.** Local tools are validated by their Zod schema in the registry. For external tools the registry validates only `context` (then removes it); the server validates everything else and reports invalid arguments as a tool error, which the model sees as a recoverable `execution_failed` result. Unknown tool names are rejected by the executor before anything is sent.
+**Validation: local vs external.** Local tools are validated by their Zod schema when LangChain's `tool.invoke()` runs them. For external tools the registry validates only `context` (then removes it); the server validates everything else and reports invalid arguments as a tool error, which the model sees as a recoverable `execution_failed` result. Unknown tool names are rejected by the executor before anything is sent.
 
 **Results.** `isError` is checked first; its text becomes the error message (cut to 500 characters). Otherwise `structuredContent` is preferred (checked to be JSON); without it, the text content is used. The model receives one or the other, never both. Other content types (images, audio, resources) are rejected as "a result GameAgent cannot use". The SDK also validates `structuredContent` against the tool's output schema: the server checks its own output and sends `isError` ("Output validation error: …"), and the client throws `InvalidResult` if a server sends invalid output anyway.
 
@@ -693,7 +710,7 @@ LangChain and LangGraph come after the fundamentals were implemented manually, t
 - **9 — LangChain.**
   - Learning objectives: model, message, tool and structured output abstractions, and how they map to the manual implementation.
   - Minimum deliverable: selected custom components replaced by LangChain where that reduces complexity, with the public API unchanged.
-  - Progress: 9.1 (fundamentals) completed; 9.2 (Chat Models and Messages: the Gemini provider on LangChain's `ChatGoogle` instead of manual REST, behind the unchanged `LlmProvider`; limitations under [Token accounting](#token-accounting)) completed; 9.3 (Structured Output cleanup: concepts and LangChain's `withStructuredOutput()` studied; the investigation found no production caller, so the unused manual implementation was removed; no experiment or migration is needed now) completed; next: 9.4 (LangChain Tool Calling). The manual implementation is preserved under the Git tag `v0.1.0-manual`.
+  - Progress: 9.1 (fundamentals) completed; 9.2 (Chat Models and Messages: the Gemini provider on LangChain's `ChatGoogle` instead of manual REST, behind the unchanged `LlmProvider`; limitations under [Token accounting](#token-accounting)) completed; 9.3 (Structured Output cleanup: concepts and LangChain's `withStructuredOutput()` studied; the investigation found no production caller, so the unused manual implementation was removed; no experiment or migration is needed now) completed; 9.4 (LangChain Tool Calling: the calculator as a LangChain `tool()`, local tools validated and run by `tool.invoke()`, the Gemini provider binding tools with `bindTools()`; the manual agent loop and MCP tools kept; see [Tool calling](#tool-calling)) completed; next: 9.5 (LangChain MCP Integration; open question: tool schemas outside Gemini's `parameters` subset, see [LangChain tool calling](#tool-calling)). The manual implementation is preserved under the Git tag `v0.1.0-manual`.
 - **10 — LangGraph.**
   - Learning objectives: graphs, nodes, edges, state, checkpoints and execution control.
   - Minimum deliverable: the agent loop on LangGraph, compared with the manual `AgentExecutor` (limits, deadline, token accounting).
