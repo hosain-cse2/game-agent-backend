@@ -3,7 +3,7 @@
 set -e
 
 root="$(git rev-parse --show-toplevel)"
-for project in agent mcp-server/game-mcp-server; do
+for project in agent mcp-server/game-mcp-server mcp-server/game-reviews-mcp-server; do
     echo "Checking $project"
     cd "$root/$project"
     npm run lint

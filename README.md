@@ -2,7 +2,7 @@
 
 > A learning-first agentic AI backend for intelligent game discovery and personalized gaming assistance.
 
-**Status:** Stage 8 (MCP) completed; Stage 9 (LangChain) in progress: 9.2, 9.3 and 9.4 (LangChain Tool Calling) completed; next: 9.5 (LangChain MCP Integration) — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP server | **Language:** TypeScript
+**Status:** Stage 8 (MCP) completed; Stage 9 (LangChain) in progress: 9.2, 9.3 and 9.4 (LangChain Tool Calling) completed; 9.5 (multiple MCP servers and LangChain's MCP adapter) in progress: 9.5.1 and 9.5.2 completed, 9.5.3 (both MCP servers integrated manually) implemented, awaiting review — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP servers | **Language:** TypeScript
 
 ## 1. Project vision
 
@@ -29,7 +29,7 @@ The initial target is a small end-to-end prototype within one week of focused le
 | 7     | Agent Loop                    | Completed                                                 |
 | 8     | Model Context Protocol (MCP)  | Completed                                                 |
 
-**Implemented today:** a React chat UI (separate repository) talks to `POST /api/chat`, which answers multi-turn conversations with Gemini through a provider-independent `LlmProvider`. Conversation history and cumulative token usage are server-owned and kept **in memory**; each request sends only the newest complete turns that fit an estimated input token budget. The model can call a local tool (`calculate`) and, when `GAME_MCP_SERVER_PATH` is set, the tools of the standalone MCP server (`searchGames`) inside a bounded agent loop: up to 5 inferences, 10 executed tool calls and 50 seconds per message. Requests and LLM responses are validated at runtime, and failures map to safe, classified error responses.
+**Implemented today:** a React chat UI (separate repository) talks to `POST /api/chat`, which answers multi-turn conversations with Gemini through a provider-independent `LlmProvider`. Conversation history and cumulative token usage are server-owned and kept **in memory**; each request sends only the newest complete turns that fit an estimated input token budget. The model can call a local tool (`calculate`) and the tools of the standalone MCP servers that are configured (`searchGames` with `GAME_MCP_SERVER_PATH`, `getGameReviews` with `GAME_REVIEWS_MCP_SERVER_PATH`) inside a bounded agent loop: up to 5 inferences, 10 executed tool calls and 50 seconds per message. Requests and LLM responses are validated at runtime, and failures map to safe, classified error responses.
 
 **Not implemented yet:** summarization, retries, structured output (removed as unused in Stage 9.3; planned for Stage 13), real game data (the MCP server uses a static sample catalogue), AI frameworks beyond LangChain's chat model and tool abstractions (`tool()`, `bindTools()`), persistence, memory, RAG, authentication and deployment. The remaining stages are listed in the [roadmap](#10-learning-and-implementation-roadmap).
 
@@ -82,7 +82,7 @@ flowchart LR
         SVC -->|"stored history +<br/>user message"| AGT["AgentExecutor<br/>bounded tool loop<br/>limits, deadline, metrics"]
         AGT <-->|"full history in,<br/>selected context out<br/>(before every inference)"| CTXSEL["selectContext()<br/>token budget, sliding window<br/>pure function"]
         AGT -->|"tool calls"| TOOLS["Tool registry + executor<br/>local: LangChain tool(), Zod-validated by invoke()<br/>external: context checked here"]
-        TOOLS -->|"external tools"| MCPC["MCP client<br/>integrations/mcp<br/>one connection, discovered at startup"]
+        TOOLS -->|"external tools"| MCPC["MCP client<br/>integrations/mcp<br/>one connection per server, discovered at startup"]
         CTXSEL --> EST["Token estimator<br/>local, approximate"]
         SVC -->|"addTurnUsage()"| USAGE["Cumulative ConversationUsage<br/>pure function, no service"]
         SVC -->|"messages + usage<br/>saved together"| STORE[("ConversationStore<br/>in-memory Map, frozen copies")]
@@ -94,6 +94,7 @@ flowchart LR
 
     GEM -->|"LangChain ChatGoogle<br/>generateContent, 45s timeout, no retries"| GAPI["Google Gemini API"]
     MCPC -->|"stdio child process<br/>(optional)"| MCPS["game-mcp-server<br/>searchGames"]
+    MCPC -->|"stdio child process<br/>(optional)"| MCPR["game-reviews-mcp-server<br/>getGameReviews"]
 ```
 
 How to read it:
@@ -101,8 +102,8 @@ How to read it:
 - **One request:** the controller validates the body, then `ChatService` loads the conversation and guards it against concurrent requests (`409`). The `AgentExecutor` selects the turns that fit the input budget, sends only those to the `LlmProvider`, runs any requested tools and repeats until the model answers or a limit forces a final answer. Only after a successful reply does `ChatService` add the new turn to the **complete** stored history and save it with the updated `ConversationUsage` in one `update()`.
 - **Token usage** flows from Gemini's `usageMetadata` → LangChain's `usage_metadata` → `GeminiProvider` (validated, mapped to `TokenUsage`) → `AgentExecutor` (summed over the run's inferences) → `ChatService` → `addTurnUsage()` → `ConversationStore`. It is logged, never returned to the client.
 - **Errors** from validation, the service or the provider are thrown and turned into safe JSON responses by the central error handler (the dotted arrow covers errors raised anywhere in the request).
-- **Composition root:** `index.ts` validates the environment, creates the `GeminiProvider`, the `ConversationStore` and the tool registry (local tools, plus the MCP server's tools when configured) once and injects them into `createApp()`. It is the only file that knows Gemini and the game MCP server are in use.
-- **MCP (optional):** external tools reach `game-mcp-server` through the MCP client over stdio; see [MCP integration](#mcp-integration).
+- **Composition root:** `index.ts` validates the environment, creates the `GeminiProvider`, the `ConversationStore` and the tool registry (local tools, plus the tools of each configured MCP server) once and injects them into `createApp()`. It is the only file that knows Gemini and the MCP servers are in use.
+- **MCP (optional):** external tools reach `game-mcp-server` and `game-reviews-mcp-server` through the MCP client over stdio, one connection per configured server; see [MCP integration](#mcp-integration).
 
 ### 5.2 Target architecture (not implemented)
 
@@ -193,7 +194,7 @@ Keep feature-specific schemas and business logic within their owning feature.
 
 ### 5.5 Target MCP server
 
-A separate Node.js application exposing game capabilities. Implemented: `searchGames` over a static sample catalogue in `mcp-server/game-mcp-server/` (see [MCP server](#mcp-server)). Further tools, such as game details and upcoming releases, are proposed, not implemented contracts.
+A separate Node.js application exposing game capabilities. Implemented: `searchGames` over a static sample catalogue in `mcp-server/game-mcp-server/` (see [MCP server](#mcp-server)). Further tools, such as game details and upcoming releases, are proposed, not implemented contracts. A second server, `mcp-server/game-reviews-mcp-server/` (`getGameReviews`, fictional sample reviews), was added in Stage 9.5.2 and is connected since Stage 9.5.3.
 
 The MCP server owns game-provider integration and tool input/output validation. It does not own LLM orchestration, conversation history or personalized memory. The server uses stdio for local learning; Streamable HTTP remains a candidate for independent network deployment.
 
@@ -294,24 +295,28 @@ game-agent-backend/
 ├── docs/                         # Placeholder
 ├── infrastructure/               # Placeholder
 ├── mcp-server/                   # One independent Node.js project per MCP server (not a package itself)
-│   └── game-mcp-server/          # Standalone MCP server: searchGames over sample data (own README)
-│       ├── src/
-│       │   ├── index.ts          # Entry point: serves the MCP server over stdio
-│       │   ├── server.ts         # createServer(): McpServer with its tools registered
-│       │   ├── server.test.ts    # Integration tests: SDK client and server, in memory
-│       │   ├── data/games.ts     # Static sample catalogue
-│       │   └── tools/
-│       │       ├── search-games.ts       # Schemas and search logic (no MCP SDK)
-│       │       └── search-games.test.ts
-│       ├── eslint.config.mjs, .prettierrc, .prettierignore
-│       ├── package.json, package-lock.json
-│       ├── tsconfig.json, tsconfig.build.json
+│   ├── game-mcp-server/          # Standalone MCP server: searchGames over sample data (own README)
+│   │   ├── src/
+│   │   │   ├── index.ts          # Entry point: serves the MCP server over stdio
+│   │   │   ├── server.ts         # createServer(): McpServer with its tools registered
+│   │   │   ├── server.test.ts    # Integration tests: SDK client and server, in memory
+│   │   │   ├── data/games.ts     # Static sample catalogue
+│   │   │   └── tools/
+│   │   │       ├── search-games.ts       # Schemas and search logic (no MCP SDK)
+│   │   │       └── search-games.test.ts
+│   │   ├── eslint.config.mjs, .prettierrc, .prettierignore
+│   │   ├── package.json, package-lock.json
+│   │   ├── tsconfig.json, tsconfig.build.json
+│   │   └── README.md
+│   └── game-reviews-mcp-server/  # Standalone MCP server: getGameReviews over fictional sample reviews (own README)
+│       ├── src/                  # Same layout: index.ts, server.ts, data/reviews.ts, tools/get-game-reviews.ts, tests
+│       ├── package.json, package-lock.json, tsconfig*.json, eslint and Prettier config
 │       └── README.md
 ├── .gitignore
 └── README.md
 ```
 
-Implemented: validated environment configuration, CORS, centralized error handling, `GET /health` and `POST /api/chat` answered by the Gemini API through the `LlmProvider` abstraction, with multi-turn conversations and cumulative token accounting kept in memory, and token-budgeted context selection. The agent uses the standalone MCP server's tools when `GAME_MCP_SERVER_PATH` is set. All other target responsibilities are still placeholders. Do not treat planned modules as implemented.
+Implemented: validated environment configuration, CORS, centralized error handling, `GET /health` and `POST /api/chat` answered by the Gemini API through the `LlmProvider` abstraction, with multi-turn conversations and cumulative token accounting kept in memory, and token-budgeted context selection. The agent uses the tools of each standalone MCP server whose path is set (`GAME_MCP_SERVER_PATH`, `GAME_REVIEWS_MCP_SERVER_PATH`). All other target responsibilities are still placeholders. Do not treat planned modules as implemented.
 
 ## 8. Implementation details
 
@@ -468,23 +473,58 @@ Added in Stage 8. `mcp-server/game-mcp-server/` is an independent Node.js projec
 
 GameAgent connects to it when `GAME_MCP_SERVER_PATH` is set (see [MCP integration](#mcp-integration)). See the [server's README](mcp-server/game-mcp-server/README.md) for schemas, commands and MCP Inspector instructions.
 
+**Second server: `game-reviews-mcp-server` (Stage 9.5.2).** `mcp-server/game-reviews-mcp-server/` is a second independent project built the same way (same SDK, Zod, tooling and versions; no shared code). It was added to make GameAgent's MCP client deal with more than one server (integrated in Stage 9.5.3). Its one tool, `getGameReviews`, returns **fictional sample** ratings (0–10), pros, cons and a summary for 1–10 games, matched by exact name, case-insensitively; duplicates count once, and unknown games are listed in `notFound` instead of being invented. Its 24 games all exist in the `game-mcp-server` catalogue with the same names (RPG, Puzzle, Roguelike, Strategy and five more genres), so a later request can search games with one server and fetch their reviews with the other. The ratings and texts are written for this project, not taken from any review platform. The tool description tells the model that the reviews are fictional demo data, not real or verified reviews, and must not be attributed to critics, players or review sites. GameAgent connects to it when `GAME_REVIEWS_MCP_SERVER_PATH` is set.
+
+```jsonc
+// getGameReviews input
+{ "gameNames": ["Baldur's Gate 3", "the witcher 3", "Unknown Game"] }
+
+// structuredContent (also returned as JSON text)
+{
+    "reviews": [
+        {
+            "gameName": "Baldur's Gate 3",
+            "rating": 9.5,
+            "pros": ["Storytelling", "Character customization", "Meaningful choices"],
+            "cons": ["Complex combat mechanics", "Long playtime"],
+            "summary": "A story-driven RPG with extensive player choices."
+        },
+        { "gameName": "The Witcher 3", "rating": 9.3, "...": "..." }
+    ],
+    "notFound": ["Unknown Game"]
+}
+```
+
+Build and run it on its own (it waits for an MCP client on stdin; see its [README](mcp-server/game-reviews-mcp-server/README.md) for MCP Inspector commands):
+
+```bash
+cd mcp-server/game-reviews-mcp-server && npm ci && npm run build && npm start
+```
+
 ### MCP integration
 
-Added in Stage 8 (8.6 integration, 8.7 review). GameAgent is an MCP **client**: it starts the standalone server as a child process, discovers its tools once and offers them to the model next to `calculate`. The registry, the `AgentExecutor` and the LLM provider know nothing about MCP: only `integrations/mcp` imports the SDK (`@modelcontextprotocol/client` v2).
+Added in Stage 8 (8.6 integration, 8.7 review). GameAgent is an MCP **client**: it starts each configured standalone server as a child process, discovers its tools once and offers them to the model next to `calculate`. Since Stage 9.5.3 it connects to two servers, `game-mcp-server` (`searchGames`) and `game-reviews-mcp-server` (`getGameReviews`), each optional. The registry, the `AgentExecutor` and the LLM provider know nothing about MCP: only `integrations/mcp` imports the SDK (`@modelcontextprotocol/client` v2).
 
 **Roles.**
 
-| MCP role   | In GameAgent                                        | Responsible for                                                                                           |
-| ---------- | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| **Host**   | The agent application (`index.ts`, `AgentExecutor`) | Owns the LLM, conversation, context and limits; decides which tool calls run; starts and stops the client |
-| **Client** | `integrations/mcp` (one SDK `Client`)               | One connection to one server: handshake, discovery, `tools/call`, timeouts, result and error mapping      |
-| **Server** | `mcp-server/game-mcp-server`                        | Tool definitions, tool-specific input validation, execution and data                                      |
+| MCP role   | In GameAgent                                                       | Responsible for                                                                                           |
+| ---------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| **Host**   | The agent application (`index.ts`, `AgentExecutor`)                | Owns the LLM, conversation, context and limits; decides which tool calls run; starts and stops the client |
+| **Client** | `integrations/mcp` (one SDK `Client` per server)                   | One connection per server: handshake, discovery, `tools/call`, timeouts, result and error mapping         |
+| **Server** | `mcp-server/game-mcp-server`, `mcp-server/game-reviews-mcp-server` | Tool definitions, tool-specific input validation, execution and data                                      |
 
 **Transport: stdio.** The client starts the server as a child process and exchanges JSON-RPC messages over its stdin and stdout, one message per line. The server logs only to stderr, because anything on stdout would be read as a protocol message.
 
-**Configuration.** Optional `GAME_MCP_SERVER_PATH`: the server's built entry file, relative to `agent/` (e.g. `../mcp-server/game-mcp-server/dist/index.js`). Unset means MCP is disabled and GameAgent runs with `calculate` only. Build the server first (`cd mcp-server/game-mcp-server && npm ci && npm run build`).
+**Configuration.** One optional variable per server, each the server's built entry file, relative to `agent/`:
 
-**Startup** (`index.ts`), in this order: validate the environment → register local tools → if configured, check the file exists, spawn it with the current Node binary (`process.execPath`, no shell) over stdio → connect (handshake) → list tools (following `nextCursor`) → register each one → create the Express app → listen. Connecting and each discovery page have a 10 s timeout. Any failure (missing file, process exits, handshake or discovery timeout, duplicate name, unsupported schema) closes the client, which also ends the child process, and **startup fails** with one clear message and exit code 1. The child gets the SDK's default minimal environment (`HOME`, `PATH`, `USER`, …), so `GEMINI_API_KEY` never reaches it; its stderr goes to GameAgent's stderr.
+| Variable                       | Server                    | Tool             | Example                                               |
+| ------------------------------ | ------------------------- | ---------------- | ----------------------------------------------------- |
+| `GAME_MCP_SERVER_PATH`         | `game-mcp-server`         | `searchGames`    | `../mcp-server/game-mcp-server/dist/index.js`         |
+| `GAME_REVIEWS_MCP_SERVER_PATH` | `game-reviews-mcp-server` | `getGameReviews` | `../mcp-server/game-reviews-mcp-server/dist/index.js` |
+
+An unset variable disables that server (logged as `MCP server <name> disabled: <variable> is not set`); with neither, GameAgent runs with `calculate` only. Build each server first (`npm ci && npm run build` in its folder). `index.ts` holds the list of known servers (name, variable, path); a new server is one more entry there plus its variable in `config/env.ts`.
+
+**Startup** (`index.ts`, `connectMcpServers()`), in this order: validate the environment → register local tools → check that each configured server's file exists (before any process starts) → for each server **in turn**: spawn it with the current Node binary (`process.execPath`, no shell) over stdio → connect (handshake) → list tools (following `nextCursor`) → register each one → then create the Express app → listen. Servers are connected one after the other, in the order of the list, so tools are registered in a fixed order (local, `game-mcp-server`, `game-reviews-mcp-server`). Connecting and each discovery page have a 10 s timeout. Any failure (missing file, process exits, handshake or discovery timeout, duplicate name, unsupported schema) of **any** configured server closes that server's client and every connection opened before it, which also ends their child processes; servers after it are never started. **Startup fails** with one message naming the server (`MCP startup failed for game-reviews-mcp-server: …`) and exit code 1. This keeps the Stage 8 policy: a configured server that can't start stops the app instead of running without its tools. The child gets the SDK's default minimal environment (`HOME`, `PATH`, `USER`, …), so `GEMINI_API_KEY` never reaches it; its stderr goes to GameAgent's stderr.
 
 **Registration.** `registerExternal()` takes a protocol-independent `ExternalTool`: name, description, JSON Schema parameters and `execute(input, signal)`. The JSON Schema is **not** converted to Zod: the registry copies it (never mutating the server's schema), requires `type: "object"` with valid `properties`/`required`, rejects a schema that defines its own `context`, drops `$schema` and adds the same required `context` parameter local tools get:
 
@@ -504,15 +544,19 @@ Added in Stage 8 (8.6 integration, 8.7 review). GameAgent is an MCP **client**: 
 
 **Results.** `isError` is checked first; its text becomes the error message (cut to 500 characters). Otherwise `structuredContent` is preferred (checked to be JSON); without it, the text content is used. The model receives one or the other, never both. Other content types (images, audio, resources) are rejected as "a result GameAgent cannot use". The SDK also validates `structuredContent` against the tool's output schema: the server checks its own output and sends `isError` ("Output validation error: …"), and the client throws `InvalidResult` if a server sends invalid output anyway.
 
+**Tool names and routing.** Each discovered tool is registered with an `execute` bound to its own server's client, so a call always goes to the server that listed it; the executor and registry don't need to know which server that is. Tool names must be unique across local tools and all servers: a duplicate fails the startup on the later server (`MCP startup failed for <later server>: A tool named "<name>" is already registered`). Names are not prefixed with the server name, so the model sees the servers' own tool names. Logs from the MCP layer (`MCP server connected`, `MCP tool call failed`, `MCP server disconnected`) include the configured server name; per-call debug logs (`Tool call requested`/`result`) show the tool name, which maps to one server through the startup log.
+
 **Timeouts and cancellation.** Each call gets `timeout: 10 s` and the run's deadline signal, so its effective limit is min(10 s, time left in the run). No call starts after the deadline. A tool timeout ("did not respond within 10 seconds") is a recoverable tool error; reaching the run deadline ends the run with the usual `timeout` error. On timeout or abort the SDK sends `notifications/cancelled`; the server may ignore it (`searchGames` does), so a cancelled call isn't guaranteed to stop. MCP calls count against the same limits as local tools (5 inferences, 10 tool calls, 50 s).
 
-**Errors.** The model and frontend never see stack traces, paths or SDK messages: protocol errors become "The tool server rejected the call.", a closed connection "The tool is unavailable.", invalid results "The tool returned an invalid result.". Logs record the tool name and a reason code (e.g. `REQUEST_TIMEOUT`, `-32602`). There is **no reconnect and no retry**: if the server process dies, a disconnect is logged and its tools fail until GameAgent restarts.
+**Errors.** The model and frontend never see stack traces, paths or SDK messages: protocol errors become "The tool server rejected the call.", a closed connection "The tool is unavailable.", invalid results "The tool returned an invalid result.". Logs record the server, the tool name and a reason code (e.g. `REQUEST_TIMEOUT`, `-32602`). There is **no reconnect and no retry**: if a server process dies, a disconnect is logged for that server and its tools fail until GameAgent restarts; the other server's tools keep working.
 
-**Shutdown.** On `SIGINT`/`SIGTERM`: stop accepting connections, wait up to 10 s for running requests (then close the remaining connections), close the MCP client (which ends the child process), exit. It runs once even if signalled again.
+**Shutdown.** On `SIGINT`/`SIGTERM`: stop accepting connections, wait up to 10 s for running requests (then close the remaining connections), close every MCP client (which ends their child processes; all are closed even if one fails), exit. It runs once even if signalled again.
 
 **Example flow** (live run, Stage 8.6): "Find three RPG games and calculate their total price…" → inference 1 calls `searchGames {genre: "RPG", limit: 3}` (MCP) → inference 2 calls `calculate add [59.99, 29.99, 39.99]` (local) → inference 3 answers €129.97, noting these are sample catalogue prices. 3 inferences, 2 tool rounds, 2 executed tool calls.
 
-**Limitations.** One server and one connection for the process lifetime; tools are discovered once (no `tools/list_changed` handling); text and structured results only; schema keywords Gemini may not support are not filtered (the server enforces them anyway); the data is a static sample catalogue.
+**Example flow with both servers** (live run, Stage 9.5.3, `gemini-3.5-flash-lite`): "Search for RPG games, retrieve available sample reviews for those games, recommend two highly rated options, and calculate their total price using your available tools." → inference 1 calls `searchGames {genre: "RPG", limit: 5}` (`game-mcp-server`) → inference 2 calls `getGameReviews` for the five games (`game-reviews-mcp-server`; four reviews, `Persona 5 Royal` in `notFound`) → inference 3 calls `calculate add [59.99, 59.99]` (local) → inference 4 answers with Baldur's Gate 3 (9.5) and Elden Ring (9.4), "€119.98", describing the ratings as sample ratings from demo data. One chat request, 4 inferences, 3 tool rounds, 3 executed tool calls, no errors.
+
+**Limitations.** One connection per server for the process lifetime; servers are started one after the other (startup time adds up); one failing server stops the startup, there is no option to start without it; duplicate tool names are rejected, not prefixed; tools are discovered once (no `tools/list_changed` handling); text and structured results only; schema keywords Gemini may not support are not filtered (the server enforces them anyway); the data is a static sample catalogue.
 
 ### Conversation state
 
@@ -710,7 +754,15 @@ LangChain and LangGraph come after the fundamentals were implemented manually, t
 - **9 — LangChain.**
   - Learning objectives: model, message, tool and structured output abstractions, and how they map to the manual implementation.
   - Minimum deliverable: selected custom components replaced by LangChain where that reduces complexity, with the public API unchanged.
-  - Progress: 9.1 (fundamentals) completed; 9.2 (Chat Models and Messages: the Gemini provider on LangChain's `ChatGoogle` instead of manual REST, behind the unchanged `LlmProvider`; limitations under [Token accounting](#token-accounting)) completed; 9.3 (Structured Output cleanup: concepts and LangChain's `withStructuredOutput()` studied; the investigation found no production caller, so the unused manual implementation was removed; no experiment or migration is needed now) completed; 9.4 (LangChain Tool Calling: the calculator as a LangChain `tool()`, local tools validated and run by `tool.invoke()`, the Gemini provider binding tools with `bindTools()`; the manual agent loop and MCP tools kept; see [Tool calling](#tool-calling)) completed; next: 9.5 (LangChain MCP Integration; open question: tool schemas outside Gemini's `parameters` subset, see [LangChain tool calling](#tool-calling)). The manual implementation is preserved under the Git tag `v0.1.0-manual`.
+  - Progress: 9.1 (fundamentals) completed; 9.2 (Chat Models and Messages: the Gemini provider on LangChain's `ChatGoogle` instead of manual REST, behind the unchanged `LlmProvider`; limitations under [Token accounting](#token-accounting)) completed; 9.3 (Structured Output cleanup: concepts and LangChain's `withStructuredOutput()` studied; the investigation found no production caller, so the unused manual implementation was removed; no experiment or migration is needed now) completed; 9.4 (LangChain Tool Calling: the calculator as a LangChain `tool()`, local tools validated and run by `tool.invoke()`, the Gemini provider binding tools with `bindTools()`; the manual agent loop and MCP tools kept; see [Tool calling](#tool-calling)) completed; 9.5 in progress (see below). The manual implementation is preserved under the Git tag `v0.1.0-manual`.
+  - Stage 9.5 (revised): Multiple MCP servers and LangChain's MCP adapter. The original plan was to replace GameAgent's MCP client with LangChain's MCP adapter (`@langchain/mcp-adapters`). With one server, the existing client on the official MCP SDK is small and simple, so the migration alone would add a dependency (the adapter requires `@langchain/langgraph`) without a clear benefit. The revised plan first adds a second server and connects both manually, then decides with evidence whether the adapter is worth it:
+    - 9.5.1: MCP adapter fundamentals. Completed.
+    - 9.5.2: a second standalone MCP server, `game-reviews-mcp-server` (see [MCP server](#mcp-server)). Completed.
+    - 9.5.3: integrate both servers with the existing MCP SDK client (see [MCP integration](#mcp-integration)). Implemented, awaiting review.
+    - 9.5.4: evaluate the complexity of manual multi-server integration.
+    - 9.5.5: evaluate LangChain's MCP adapter and migrate only if justified.
+    - 9.5.6: compare the implementations, validate and merge.
+  - The comparison covers: adding servers, connection configuration and lifecycle, discovery and registration across servers, duplicate tool names, failure isolation (today one failing server stops startup), timeouts and cancellation, structured results, error handling and logging, code complexity, dependencies and framework coupling. Also open: tool schemas outside Gemini's `parameters` subset (see [LangChain tool calling](#tool-calling)).
 - **10 — LangGraph.**
   - Learning objectives: graphs, nodes, edges, state, checkpoints and execution control.
   - Minimum deliverable: the agent loop on LangGraph, compared with the manual `AgentExecutor` (limits, deadline, token accounting).
@@ -846,14 +898,15 @@ npm run dev
 
 The API runs at <http://localhost:8000>. The server refuses to start, and lists the problems, if the environment is invalid.
 
-| Variable               | Required | Description                                                                                               |
-| ---------------------- | -------- | --------------------------------------------------------------------------------------------------------- |
-| `PORT`                 | No       | Port to listen on, 1–65535. Defaults to `8000`                                                            |
-| `CORS_ORIGIN`          | Yes      | Allowed frontend origin, e.g. `http://localhost:5173`. No path or trailing slash                          |
-| `LOG_LEVEL`            | No       | `info` (default) or `debug`. `debug` also prints tool arguments and results                               |
-| `GEMINI_API_KEY`       | Yes      | Google Gemini API key. Secret: keep it only in `.env`; it is never logged or returned                     |
-| `GEMINI_MODEL`         | Yes      | Gemini model ID, e.g. `gemini-3.5-flash-lite`. Letters, digits, `.`, `_` and `-` only                     |
-| `GAME_MCP_SERVER_PATH` | No       | Built MCP server entry, relative to `agent/`. Unset disables MCP. See [MCP integration](#mcp-integration) |
+| Variable                       | Required | Description                                                                                                              |
+| ------------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `PORT`                         | No       | Port to listen on, 1–65535. Defaults to `8000`                                                                           |
+| `CORS_ORIGIN`                  | Yes      | Allowed frontend origin, e.g. `http://localhost:5173`. No path or trailing slash                                         |
+| `LOG_LEVEL`                    | No       | `info` (default) or `debug`. `debug` also prints tool arguments and results                                              |
+| `GEMINI_API_KEY`               | Yes      | Google Gemini API key. Secret: keep it only in `.env`; it is never logged or returned                                    |
+| `GEMINI_MODEL`                 | Yes      | Gemini model ID, e.g. `gemini-3.5-flash-lite`. Letters, digits, `.`, `_` and `-` only                                    |
+| `GAME_MCP_SERVER_PATH`         | No       | Built `game-mcp-server` entry, relative to `agent/`. Unset disables that server. See [MCP integration](#mcp-integration) |
+| `GAME_REVIEWS_MCP_SERVER_PATH` | No       | Built `game-reviews-mcp-server` entry, relative to `agent/`. Unset disables that server                                  |
 
 | Command                | Description                         |
 | ---------------------- | ----------------------------------- |
@@ -866,18 +919,21 @@ The API runs at <http://localhost:8000>. The server refuses to start, and lists 
 | `npm run format`       | Format files with Prettier          |
 | `npm run format:check` | Check formatting                    |
 
-The pre-push hook in `.githooks/` runs lint and the format check for `agent/` and `mcp-server/game-mcp-server/` (run `npm ci` in both first). Enable it once per clone with `git config core.hooksPath .githooks`. There are no CI workflows yet.
+The pre-push hook in `.githooks/` runs lint and the format check for `agent/`, `mcp-server/game-mcp-server/` and `mcp-server/game-reviews-mcp-server/` (run `npm ci` in each first). Enable it once per clone with `git config core.hooksPath .githooks`. There are no CI workflows yet.
 
-Automated tests never call the real Gemini API and need no credentials: the Gemini provider tests mock `fetch`; the chat service and HTTP tests use a fake `LlmProvider` (and a silent fake logger); the store, usage, context and environment tests need no LLM at all. MCP tests use an in-memory MCP server; one test starts the real built `game-mcp-server` over stdio and is skipped (shown as skipped) if it isn't built.
+Automated tests never call the real Gemini API and need no credentials: the Gemini provider tests mock `fetch`; the chat service and HTTP tests use a fake `LlmProvider` (and a silent fake logger); the store, usage, context and environment tests need no LLM at all. MCP tests use in-memory MCP servers; one test starts both real built servers over stdio and is skipped (shown as skipped) if either isn't built.
 
-To run with MCP tools, build the server once and set the path in `agent/.env`, then start the backend as usual (without the variable, MCP is disabled):
+To run with MCP tools, build the servers once and set their paths in `agent/.env`, then start the backend as usual (a server whose variable is unset is disabled):
 
 ```bash
 cd mcp-server/game-mcp-server && npm ci && npm run build
-# agent/.env: GAME_MCP_SERVER_PATH=../mcp-server/game-mcp-server/dist/index.js
+cd ../game-reviews-mcp-server && npm ci && npm run build
+# agent/.env:
+# GAME_MCP_SERVER_PATH=../mcp-server/game-mcp-server/dist/index.js
+# GAME_REVIEWS_MCP_SERVER_PATH=../mcp-server/game-reviews-mcp-server/dist/index.js
 ```
 
-The MCP server has its own commands; see its [README](mcp-server/game-mcp-server/README.md).
+Each MCP server has its own commands; see the READMEs of [game-mcp-server](mcp-server/game-mcp-server/README.md) and [game-reviews-mcp-server](mcp-server/game-reviews-mcp-server/README.md).
 
 `agent/experiments/` holds local learning scripts (such as the original Gemini experiment). It is ignored by Git, ESLint and Prettier and is not part of the application.
 

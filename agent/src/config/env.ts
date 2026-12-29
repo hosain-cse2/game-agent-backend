@@ -10,6 +10,12 @@ const originSchema = z
         'Must be an origin like http://localhost:5173: no path, query, fragment or trailing slash',
     )
 
+const mcpServerPathSchema = z
+    .string()
+    .trim()
+    .min(1, 'Must not be empty; unset it to disable this MCP server')
+    .optional()
+
 const envSchema = z.object({
     // Environment variables are always strings, so coerce "8000" to 8000.
     PORT: z.coerce.number().int().min(1).max(65535).default(8000),
@@ -18,12 +24,10 @@ const envSchema = z.object({
     // "debug" also logs tool arguments and results, which can contain user data.
     LOG_LEVEL: z.enum(['info', 'debug']).default('info'),
 
-    // Entry file of the game MCP server (its dist/index.js). Unset: MCP is disabled.
-    GAME_MCP_SERVER_PATH: z
-        .string()
-        .trim()
-        .min(1, 'Must not be empty; unset it to disable MCP')
-        .optional(),
+    // Entry files (dist/index.js) of the MCP servers. Each one is optional: an
+    // unset path disables that server; with neither, MCP is disabled.
+    GAME_MCP_SERVER_PATH: mcpServerPathSchema,
+    GAME_REVIEWS_MCP_SERVER_PATH: mcpServerPathSchema,
 
     // Secret. Error messages below never include the value itself.
     GEMINI_API_KEY: z.string('Required').trim().min(1, 'Required'),

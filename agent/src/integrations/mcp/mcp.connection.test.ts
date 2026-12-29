@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { isDeepStrictEqual } from 'node:util'
 import { describe, it } from 'node:test'
 import { tool } from '@langchain/core/tools'
 import type { CallToolResult } from '@modelcontextprotocol/server'
@@ -8,7 +9,7 @@ import { calculatorTool } from '../../features/tools/calculator.tool'
 import { executeToolCall } from '../../features/tools/tool.executor'
 import { createToolRegistry } from '../../features/tools/tool.registry'
 import type { LlmToolCall } from '../llm/llm.types'
-import { connectMcpTools, createStdioTransport } from './mcp.connection'
+import { connectMcpServers, connectMcpTools, createStdioTransport } from './mcp.connection'
 
 const GAMES = [
     { name: "Baldur's Gate 3", genre: 'RPG', price: 59.99 },
@@ -103,6 +104,7 @@ const setup = async ({ toolTimeoutMs = 5_000, server = createTestServer().server
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
     await server.connect(serverTransport)
     const connection = await connectMcpTools({
+        name: 'configured-name',
         transport: clientTransport,
         registry,
         logger,
@@ -133,9 +135,10 @@ describe('connectMcpTools', () => {
             registry.definitions().map((definition) => definition.name),
             ['calculate', ...connection.toolNames],
         )
+        // The configured name, not the name the server reports, so logs match the configuration.
         assert.deepEqual(logs[0], [
             'MCP server connected',
-            { server: 'test-server', version: '9.9.9', tools: connection.toolNames },
+            { server: 'configured-name', version: '9.9.9', tools: connection.toolNames },
         ])
         await connection.close()
     })
@@ -258,7 +261,7 @@ describe('connectMcpTools', () => {
             })
             assert.deepEqual(logs.at(-1), [
                 'MCP tool call failed',
-                { tool: 'greet', reason: '-32602' },
+                { server: 'configured-name', tool: 'greet', reason: '-32602' },
             ])
             await connection.close()
         })
@@ -284,7 +287,11 @@ describe('connectMcpTools', () => {
                 })
                 assert.deepEqual(logs.at(-1), [
                     'MCP tool call failed',
-                    { tool: 'waitsForCancel', reason: 'REQUEST_TIMEOUT' },
+                    {
+                        server: 'configured-name',
+                        tool: 'waitsForCancel',
+                        reason: 'REQUEST_TIMEOUT',
+                    },
                 ])
                 await testServer.cancellationReceived
                 await connection.close()
@@ -334,7 +341,11 @@ describe('connectMcpTools', () => {
                 error: { code: 'execution_failed', message: 'The tool is unavailable.' },
             })
             assert.ok(
-                logs.some(([message]) => String(message).startsWith('MCP server disconnected')),
+                logs.some(
+                    ([message, details]) =>
+                        String(message).startsWith('MCP server disconnected') &&
+                        isDeepStrictEqual(details, { server: 'configured-name' }),
+                ),
             )
             await connection.close()
         })
@@ -356,11 +367,12 @@ describe('connectMcpTools', () => {
 
             await assert.rejects(
                 connectMcpTools({
+                    name: 'clashing',
                     transport: clientTransport,
                     registry,
                     logger: { info: () => {} },
                 }),
-                /MCP startup failed: A tool named "greet" is already registered/,
+                /MCP startup failed for clashing: A tool named "greet" is already registered/,
             )
             assert.equal(serverClosed, true)
         })
@@ -377,6 +389,7 @@ describe('connectMcpTools', () => {
 
             await assert.rejects(
                 connectMcpTools({
+                    name: 'conflict',
                     transport: clientTransport,
                     registry: createToolRegistry(),
                     logger: { info: () => {} },
@@ -390,11 +403,12 @@ describe('connectMcpTools', () => {
             await serverTransport.close()
             await assert.rejects(
                 connectMcpTools({
+                    name: 'closed',
                     transport: clientTransport,
                     registry: createToolRegistry(),
                     logger: { info: () => {} },
                 }),
-                /MCP startup failed/,
+                /MCP startup failed for closed/,
             )
         })
     })
@@ -411,11 +425,220 @@ describe('connectMcpTools', () => {
     })
 })
 
+// A server with the given tools; each records the calls it receives and answers
+// with its server's name, so a test can see which server ran a call.
+const createNamedServer = (serverName: string, toolNames: string[]) => {
+    const server = new McpServer({ name: serverName, version: '1.0.0' })
+    const received: string[] = []
+    for (const toolName of toolNames) {
+        server.registerTool(
+            toolName,
+            {
+                description: `${toolName} on ${serverName}.`,
+                inputSchema: z.object({ value: z.string() }),
+                outputSchema: z.object({ server: z.string(), value: z.string() }),
+            },
+            ({ value }) => {
+                received.push(`${toolName}(${value})`)
+                const output = { server: serverName, value }
+                return {
+                    content: [{ type: 'text', text: JSON.stringify(output) }],
+                    structuredContent: output,
+                }
+            },
+        )
+    }
+    let closed = false
+    server.server.onclose = () => {
+        closed = true
+    }
+    const config = async () => {
+        const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+        await server.connect(serverTransport)
+        return { name: serverName, transport: clientTransport }
+    }
+    // Set by the MCP handshake, so a server without one was never contacted.
+    const wasContacted = () => server.server.getClientVersion() !== undefined
+    return { config, received, isClosed: () => closed, wasContacted }
+}
+
+describe('connectMcpServers', () => {
+    const silentLogger = { info: () => {} }
+
+    it('connects nothing when no server is configured', async () => {
+        const registry = createToolRegistry()
+        registry.register(calculatorTool)
+
+        const connection = await connectMcpServers({
+            servers: [],
+            registry,
+            logger: silentLogger,
+        })
+
+        assert.deepEqual(connection.toolNames, [])
+        assert.deepEqual(
+            registry.definitions().map((definition) => definition.name),
+            ['calculate'],
+        )
+        await connection.close()
+    })
+
+    it('connects a single server', async () => {
+        const games = createNamedServer('games', ['searchGames'])
+        const registry = createToolRegistry()
+
+        const connection = await connectMcpServers({
+            servers: [await games.config()],
+            registry,
+            logger: silentLogger,
+        })
+
+        assert.deepEqual(connection.toolNames, ['searchGames'])
+        await connection.close()
+        assert.equal(games.isClosed(), true)
+    })
+
+    it('registers the tools of every server in configuration order, next to local tools', async () => {
+        const games = createNamedServer('games', ['searchGames'])
+        const reviews = createNamedServer('reviews', ['getGameReviews', 'getReviewCount'])
+        const registry = createToolRegistry()
+        registry.register(calculatorTool)
+        const logs: unknown[][] = []
+
+        const connection = await connectMcpServers({
+            servers: [await games.config(), await reviews.config()],
+            registry,
+            logger: { info: (...args: unknown[]) => void logs.push(args) },
+        })
+
+        assert.deepEqual(connection.toolNames, ['searchGames', 'getGameReviews', 'getReviewCount'])
+        assert.deepEqual(
+            registry.definitions().map((definition) => definition.name),
+            ['calculate', 'searchGames', 'getGameReviews', 'getReviewCount'],
+        )
+        // Every discovered tool gets the context argument, whichever server it is from.
+        for (const definition of registry.definitions().slice(1)) {
+            assert.deepEqual(definition.parameters.required, ['context', 'value'])
+        }
+        assert.deepEqual(
+            logs.map(([message, details]) => [message, (details as { server: string }).server]),
+            [
+                ['MCP server connected', 'games'],
+                ['MCP server connected', 'reviews'],
+            ],
+        )
+        await connection.close()
+    })
+
+    it('sends each call to the server that owns the tool', async () => {
+        const games = createNamedServer('games', ['searchGames'])
+        const reviews = createNamedServer('reviews', ['getGameReviews'])
+        const registry = createToolRegistry()
+        const connection = await connectMcpServers({
+            servers: [await games.config(), await reviews.config()],
+            registry,
+            logger: silentLogger,
+        })
+
+        const search = await executeToolCall(registry, call('searchGames', { value: 'rpg' }))
+        const review = await executeToolCall(registry, call('getGameReviews', { value: 'hades' }))
+
+        assert.deepEqual(search.output, { result: { server: 'games', value: 'rpg' } })
+        assert.deepEqual(review.output, { result: { server: 'reviews', value: 'hades' } })
+        // The context was removed before each call reached its server.
+        assert.deepEqual(games.received, ['searchGames(rpg)'])
+        assert.deepEqual(reviews.received, ['getGameReviews(hades)'])
+        await connection.close()
+    })
+
+    it('fails on a tool name used by two servers, naming the later one, and closes both', async () => {
+        const first = createNamedServer('first', ['search'])
+        const second = createNamedServer('second', ['lookup', 'search'])
+
+        await assert.rejects(
+            connectMcpServers({
+                servers: [await first.config(), await second.config()],
+                registry: createToolRegistry(),
+                logger: silentLogger,
+            }),
+            /MCP startup failed for second: A tool named "search" is already registered/,
+        )
+        assert.equal(first.isClosed(), true)
+        assert.equal(second.isClosed(), true)
+    })
+
+    it('closes the servers connected before one that fails, and never contacts the rest', async () => {
+        const first = createNamedServer('first', ['search'])
+        const last = createNamedServer('last', ['lookup'])
+        const [brokenTransport, brokenServerSide] = InMemoryTransport.createLinkedPair()
+        await brokenServerSide.close()
+
+        await assert.rejects(
+            connectMcpServers({
+                servers: [
+                    await first.config(),
+                    { name: 'broken', transport: brokenTransport },
+                    await last.config(),
+                ],
+                registry: createToolRegistry(),
+                logger: silentLogger,
+            }),
+            /MCP startup failed for broken/,
+        )
+        assert.equal(first.wasContacted(), true)
+        assert.equal(first.isClosed(), true)
+        assert.equal(last.wasContacted(), false)
+    })
+
+    it('closes every connection, only once, even when called again', async () => {
+        const games = createNamedServer('games', ['searchGames'])
+        const reviews = createNamedServer('reviews', ['getGameReviews'])
+        const connection = await connectMcpServers({
+            servers: [await games.config(), await reviews.config()],
+            registry: createToolRegistry(),
+            logger: silentLogger,
+        })
+
+        await Promise.all([connection.close(), connection.close()])
+        await connection.close()
+
+        assert.equal(games.isClosed(), true)
+        assert.equal(reviews.isClosed(), true)
+    })
+
+    it('keeps one failing server from affecting calls to the other', async () => {
+        const games = createNamedServer('games', ['searchGames'])
+        const reviewsServer = new McpServer({ name: 'reviews', version: '1.0.0' })
+        reviewsServer.registerTool(
+            'getGameReviews',
+            { description: 'Fails.', inputSchema: z.object({}) },
+            () => ({ content: [{ type: 'text', text: 'No reviews today.' }], isError: true }),
+        )
+        const [reviewsClient, reviewsServerSide] = InMemoryTransport.createLinkedPair()
+        await reviewsServer.connect(reviewsServerSide)
+        const registry = createToolRegistry()
+        const connection = await connectMcpServers({
+            servers: [await games.config(), { name: 'reviews', transport: reviewsClient }],
+            registry,
+            logger: silentLogger,
+        })
+
+        const review = await executeToolCall(registry, call('getGameReviews', {}))
+        const search = await executeToolCall(registry, call('searchGames', { value: 'rpg' }))
+
+        assert.deepEqual(review.output, {
+            error: { code: 'execution_failed', message: 'No reviews today.' },
+        })
+        assert.deepEqual(search.output, { result: { server: 'games', value: 'rpg' } })
+        await connection.close()
+    })
+})
+
 describe('createStdioTransport', () => {
-    it('refuses a path that is not a file', () => {
+    it('refuses a path that is not a file, naming the setting it came from', () => {
         assert.throws(
-            () => createStdioTransport('./does-not-exist/index.js'),
-            /GAME_MCP_SERVER_PATH: no file at .*does-not-exist.*Build the MCP server first/,
+            () => createStdioTransport('./does-not-exist/index.js', 'SOME_SERVER_PATH'),
+            /SOME_SERVER_PATH: no file at .*does-not-exist.*Build the MCP server first/,
         )
     })
 })
