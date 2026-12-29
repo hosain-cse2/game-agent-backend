@@ -63,7 +63,7 @@ describe('token estimator', () => {
         assert.equal(estimateToolDefinitionsTokens([], config), 0)
     })
 
-    it('estimates tool messages from their whole serialized form, text messages as before', () => {
+    it('estimates tool result messages from their whole serialized form, text messages as before', () => {
         const toolMessage = {
             role: 'tool' as const,
             results: [{ toolCallId: '1', name: 'a', output: { result: 'ok' } }],
@@ -73,6 +73,26 @@ describe('token estimator', () => {
         assert.equal(
             estimateInferenceMessageTokens(user('abc'), config),
             estimateMessageTokens(user('abc'), config),
+        )
+    })
+
+    it('estimates tool call messages without their opaque providerState', () => {
+        const toolCallMessage = {
+            role: 'assistant' as const,
+            parts: [
+                { type: 'text' as const, text: 'Searching' },
+                { type: 'tool_call' as const, toolCall: { id: '1', name: 'a', arguments: {} } },
+            ],
+        }
+        const withProviderState = {
+            ...toolCallMessage,
+            providerState: { thoughtSignatures: ['x'.repeat(3000)] },
+        }
+        // role and parts still count; only providerState is left out.
+        const length = JSON.stringify(toolCallMessage).length
+        assert.equal(
+            estimateInferenceMessageTokens(withProviderState, config),
+            Math.ceil(length / 3) + 4,
         )
     })
 })
