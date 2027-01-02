@@ -16,6 +16,7 @@ import type {
 import type { ContextConfig } from '../chat/context.config'
 import { estimateToolDefinitionsTokens } from '../chat/token.estimator'
 import { calculatorTool } from '../tools/calculator.tool'
+import type { ExternalTool } from '../tools/tool.registry'
 import { createToolRegistry, ToolError } from '../tools/tool.registry'
 import type { AgentLimits } from './agent.executor'
 import {
@@ -69,11 +70,13 @@ const setup = ({
     budget = 100_000,
     withTools = true,
     debugFails = false,
+    externalTools = [],
 }: {
     limits?: Partial<AgentLimits>
     budget?: number
     withTools?: boolean
     debugFails?: boolean
+    externalTools?: readonly ExternalTool[]
 } = {}) => {
     const requests: LlmRequest[] = []
     const queue: Step[] = []
@@ -128,6 +131,7 @@ const setup = ({
             ),
         )
     }
+    for (const externalTool of externalTools) tools.registerExternal(externalTool)
     const logs: unknown[][] = []
     const debugLogs: [string, Readonly<Record<string, unknown>>][] = []
     const agent = createAgentExecutor({
@@ -155,6 +159,8 @@ const lastToolResults = (request: LlmRequest): LlmToolResultMessage => {
     assert.ok(message && message.role === 'tool')
     return message
 }
+const unsavedLogs = (logs: unknown[][]) =>
+    logs.filter((log) => log[0] === 'LLM usage of an unsaved turn')
 const unsavedLog = (logs: unknown[][]) => {
     const entry = logs.find((log) => log[0] === 'LLM usage of an unsaved turn')
     return entry?.[1] as { usage: unknown; perInference: { outcome: string }[] } | undefined
@@ -393,6 +399,38 @@ describe('createAgentExecutor', () => {
             assert.equal(requests[0].signal, requests[1].signal)
         })
 
+        it('passes the same deadline signal to every tool execution', async () => {
+            const toolSignals: AbortSignal[] = []
+            const { agent, requests, queue } = setup({
+                externalTools: [
+                    {
+                        name: 'probe',
+                        description: 'Records the signal it runs with.',
+                        parameters: { type: 'object', properties: {} },
+                        execute: (_input, signal) => {
+                            toolSignals.push(signal)
+                            return Promise.resolve('ok')
+                        },
+                    },
+                ],
+            })
+            const probe = (id: string): LlmToolCall => ({
+                id,
+                name: 'probe',
+                arguments: { context: 'Probe' },
+            })
+            queue.push(
+                toolCalls([probe('p1'), probe('p2')]),
+                toolCalls([probe('p3')]),
+                text('Done'),
+            )
+
+            await agent.run([], user('Probe'))
+
+            assert.equal(toolSignals.length, 3)
+            assert.ok(toolSignals.every((signal) => signal === requests[0].signal))
+        })
+
         it('propagates the deadline to a running inference as a timeout', async () => {
             const { agent, queue, logs } = setup({ limits: { maxDurationMs: 20 } })
             // Like the Gemini provider: fails with a timeout when the signal fires.
@@ -424,7 +462,8 @@ describe('createAgentExecutor', () => {
 
             await assert.rejects(agent.run([], user('Wait')), isLlmError('timeout'))
             assert.equal(requests.length, 1)
-            // The tokens already consumed are still reported.
+            // The tokens already consumed are still reported, once.
+            assert.equal(unsavedLogs(logs).length, 1)
             assert.deepEqual(unsavedLog(logs)?.usage, tokens(7, 1, 8))
         })
 
@@ -639,19 +678,19 @@ describe('createAgentExecutor', () => {
             assert.equal(result.metrics.perInference[0].usage, 'unreported')
         })
 
-        it('logs the usage of a failed run, including a rejected final inference', async () => {
+        it('logs the usage of a failed run once, including a rejected final inference', async () => {
             const { agent, queue, logs } = setup()
-            queue.push(
-                toolCalls([calc('a', 1, 1)], tokens(10, 1, 11)),
-                new LlmError({
-                    kind: 'incomplete',
-                    retryable: false,
-                    reason: 'MAX_TOKENS',
-                    inference: { model: 'fake-model', usage: tokens(40, 100, 140) },
-                }),
-            )
+            const maxTokens = new LlmError({
+                kind: 'incomplete',
+                retryable: false,
+                reason: 'MAX_TOKENS',
+                inference: { model: 'fake-model', usage: tokens(40, 100, 140) },
+            })
+            queue.push(toolCalls([calc('a', 1, 1)], tokens(10, 1, 11)), maxTokens)
 
-            await assert.rejects(agent.run([], user('Long')), isLlmError('incomplete'))
+            // The original error, not a wrapper from the graph runtime.
+            await assert.rejects(agent.run([], user('Long')), (error) => error === maxTokens)
+            assert.equal(unsavedLogs(logs).length, 1)
             const log = unsavedLog(logs)
             assert.deepEqual(log?.usage, tokens(50, 101, 151))
             assert.deepEqual(
@@ -687,6 +726,64 @@ describe('createAgentExecutor', () => {
             await agent.run([], user('1 + 1'))
 
             assert.deepEqual(logs, [])
+        })
+    })
+
+    describe('graph execution', () => {
+        it('completes the longest permitted run within the recursion limit', async () => {
+            const { agent, queue } = setup()
+            queue.push(
+                toolCalls([calc('c1', 1, 1)]),
+                toolCalls([calc('c2', 2, 2)]),
+                toolCalls([calc('c3', 3, 3)]),
+                toolCalls([calc('c4', 4, 4)]),
+                text('Done'),
+            )
+
+            const result = await agent.run([], user('Keep going'))
+
+            assert.equal(result.metrics.inferences, DEFAULT_AGENT_LIMITS.maxInferences)
+            assert.equal(result.metrics.toolRounds, 4)
+            assert.equal(result.metrics.stopReason, 'inference_limit')
+        })
+
+        it('runs a single permitted inference with tool choice none', async () => {
+            const { agent, requests, queue } = setup({ limits: { maxInferences: 1 } })
+            queue.push(text('Hello'))
+
+            const result = await agent.run([], user('Hi'))
+
+            assert.equal(result.final.text, 'Hello')
+            assert.equal(requests[0].toolChoice, 'none')
+            assert.equal(result.metrics.stopReason, 'inference_limit')
+        })
+
+        it('keeps concurrent runs of one executor isolated', async () => {
+            const { agent, queue, executed } = setup()
+            // Answers by what each request contains, whatever order the runs interleave in.
+            const respond = (request: LlmRequest): Promise<LlmResponse> => {
+                const last = request.messages.at(-1)
+                if (last?.role === 'user') {
+                    const n = Number(last.content)
+                    return Promise.resolve(toolCalls([calc(`call-${n}`, n, n)]))
+                }
+                assert.ok(last?.role === 'tool')
+                return Promise.resolve(text(`answered ${last.results[0].toolCallId}`))
+            }
+            queue.push(respond, respond, respond, respond)
+
+            const [first, second] = await Promise.all([
+                agent.run([], user('1')),
+                agent.run([user('earlier'), { role: 'assistant', content: 'ok' }], user('2')),
+            ])
+
+            assert.equal(first.final.text, 'answered call-1')
+            assert.equal(second.final.text, 'answered call-2')
+            assert.deepEqual(executed.sort(), ['1+1', '2+2'])
+            assert.equal(first.metrics.executedToolCalls, 1)
+            assert.equal(second.metrics.executedToolCalls, 1)
+            assert.equal(first.selected.includedTurns, 0)
+            assert.equal(second.selected.includedTurns, 1)
         })
     })
 })
