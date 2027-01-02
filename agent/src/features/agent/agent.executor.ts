@@ -1,9 +1,10 @@
+import type { Runtime } from '@langchain/langgraph'
+import { END, START, StateGraph } from '@langchain/langgraph'
 import { z } from 'zod'
 import { HttpError } from '../../core/errors/http-error'
 import type { Logger } from '../../core/logging/logger'
 import { LlmError } from '../../integrations/llm/llm.errors'
 import type {
-    LlmInferenceMessage,
     LlmMessage,
     LlmProvider,
     LlmResponse,
@@ -19,6 +20,7 @@ import { selectContext } from '../chat/context.selector'
 import { combineUsage } from '../chat/conversation.usage'
 import { executeToolCalls } from '../tools/tool.executor'
 import type { ToolRegistry } from '../tools/tool.registry'
+import { agentGraphState } from './agent.state'
 
 // ---- Limits ----
 
@@ -118,9 +120,17 @@ export const MESSAGE_TOO_LONG =
 const TOOL_CALL_LIMIT_MESSAGE =
     'Not executed: these calls would exceed the tool call limit. Answer with the information you already have.'
 
-// A bounded tool-calling loop for one user message. Provider-independent and
-// stateless between runs: everything it creates (tool calls, results, metrics)
-// lives in run() and is never stored.
+type AgentGraphState = typeof agentGraphState.State
+type AgentGraphUpdate = typeof agentGraphState.Update
+
+// Request-scoped values that are not state: passed to every node by reference.
+const agentRunContextSchema = z.object({ deadline: z.custom<AbortSignal>() })
+type AgentRunContext = z.infer<typeof agentRunContextSchema>
+
+// A bounded tool-calling loop for one user message, as a LangGraph graph with two
+// nodes: callLlm (policy, context selection, inference, metrics) and
+// executeTools (one batch). Provider-independent and stateless between runs:
+// each run() starts with fresh graph state and its own deadline, never stored.
 export const createAgentExecutor = ({
     llm,
     tools,
@@ -133,178 +143,211 @@ export const createAgentExecutor = ({
 }: AgentExecutorDeps): AgentExecutor => {
     const toolDefinitions = tools.definitions()
 
-    const run = async (
-        history: readonly LlmMessage[],
-        userMessage: LlmMessage,
-    ): Promise<AgentResult> => {
-        // One deadline for the whole run; also passed to every inference.
-        const deadline = AbortSignal.timeout(limits.maxDurationMs)
-        const checkDeadline = (): void => {
-            if (deadline.aborted) throw new LlmError({ kind: 'timeout', retryable: true })
-        }
-
-        // This run's tool calls and results, in order. Sent with every later
-        // inference, always together and never trimmed.
-        const continuation: LlmInferenceMessage[] = []
-        const perInference: InferenceMetrics[] = []
-        let executedToolCalls = 0
-        // Set when a batch was rejected: the next inference must answer.
-        let forcedBy: AgentStopReason | undefined
-
+    const callLlm = async (
+        state: AgentGraphState,
+        runtime: Runtime<AgentRunContext>,
+    ): Promise<AgentGraphUpdate> => {
+        const deadline = deadlineOf(runtime)
+        // Grows with this inference's metrics, so a failure logs them too.
+        let perInference = state.perInference
         try {
-            for (;;) {
-                checkDeadline()
-                const isLastInference = perInference.length + 1 === limits.maxInferences
-                const stopReason: AgentStopReason | undefined = isLastInference
-                    ? 'inference_limit'
-                    : executedToolCalls >= limits.maxToolCalls
-                      ? 'tool_call_limit'
-                      : forcedBy
-                const toolChoice: LlmToolChoice = stopReason === undefined ? 'auto' : 'none'
+            checkDeadline(deadline)
+            const isLastInference = perInference.length + 1 === limits.maxInferences
+            const forcedBy = isLastInference
+                ? 'inference_limit'
+                : countExecutedToolCalls(perInference) >= limits.maxToolCalls
+                  ? 'tool_call_limit'
+                  : state.forcedBy
+            const toolChoice: LlmToolChoice = forcedBy === undefined ? 'auto' : 'none'
 
-                // Recalculated every time: the continuation grows, so older turns may
-                // have to go. Tool choice doesn't change the size of the request.
-                const selected = selectContext({
-                    history,
+            // Recalculated every time: the continuation grows, so older turns may
+            // have to go. Tool choice doesn't change the size of the request.
+            const selected = selectContext({
+                history: state.history,
+                systemPrompt,
+                userMessage: state.userMessage,
+                tools: toolDefinitions,
+                continuation: state.continuation,
+                config: contextConfig,
+            })
+            if (!selected.fits) {
+                // Before any tool call only the user's message can be too long; after,
+                // it is this run's tool calls and results, not the user's fault.
+                throw state.continuation.length === 0
+                    ? new HttpError(400, MESSAGE_TOO_LONG)
+                    : new LlmError({ kind: 'context_limit', retryable: false })
+            }
+
+            let response: LlmResponse
+            try {
+                response = await llm.generate({
                     systemPrompt,
-                    userMessage,
-                    tools: toolDefinitions,
-                    continuation,
-                    config: contextConfig,
+                    messages: selected.messages,
+                    temperature,
+                    maxOutputTokens,
+                    signal: deadline,
+                    // Without registered tools, the request is exactly as before Stage 6.
+                    ...(toolDefinitions.length > 0 && { tools: toolDefinitions, toolChoice }),
                 })
-                if (!selected.fits) {
-                    // Before any tool call only the user's message can be too long; after,
-                    // it is this run's tool calls and results, not the user's fault.
-                    throw continuation.length === 0
-                        ? new HttpError(400, MESSAGE_TOO_LONG)
-                        : new LlmError({ kind: 'context_limit', retryable: false })
-                }
-
-                let response: LlmResponse
-                try {
-                    response = await llm.generate({
-                        systemPrompt,
-                        messages: selected.messages,
-                        temperature,
-                        maxOutputTokens,
-                        signal: deadline,
-                        // Without registered tools, the request is exactly as before Stage 6.
-                        ...(toolDefinitions.length > 0 && { tools: toolDefinitions, toolChoice }),
-                    })
-                } catch (error) {
-                    // A rejected answer still consumed tokens: keep its usage.
-                    if (error instanceof LlmError && error.inference !== undefined) {
-                        perInference.push({
+            } catch (error) {
+                // A rejected answer still consumed tokens: keep its usage.
+                if (error instanceof LlmError && error.inference !== undefined) {
+                    perInference = [
+                        ...perInference,
+                        {
                             ...inferenceMetrics(toolChoice, selected, error.inference.usage),
                             outcome: 'error',
-                        })
-                    }
-                    throw error
-                }
-
-                const toolCallMessage = response.toolCallMessage
-                const calls = toolCallMessage === undefined ? [] : getToolCalls(toolCallMessage)
-                // Tools were disabled for this inference, so its tool calls can't be used.
-                const unexpected = calls.length > 0 && toolChoice === 'none'
-                // All or nothing: a partly executed batch would be harder for the model
-                // to interpret. Every call still gets a matching result.
-                const rejected =
-                    !unexpected && calls.length > limits.maxToolCalls - executedToolCalls
-                // Recorded before anything else can fail, so its usage is never lost.
-                const metricsIndex =
-                    perInference.push({
-                        ...inferenceMetrics(toolChoice, selected, response.usage),
-                        outcome:
-                            toolCallMessage === undefined
-                                ? 'final_answer'
-                                : unexpected
-                                  ? 'error'
-                                  : 'tool_calls',
-                        requestedToolCalls: calls.length,
-                        executedToolCalls: unexpected || rejected ? 0 : calls.length,
-                    }) - 1
-                // Every inference before this one asked for tools too (otherwise the run
-                // would have ended), so the tool round has the same number.
-                const position = { inference: metricsIndex + 1, toolRound: metricsIndex + 1 }
-                for (const call of calls) {
-                    logDebug('Tool call requested', {
-                        ...position,
-                        toolCallId: call.id,
-                        name: call.name,
-                        arguments: call.arguments,
-                    })
-                }
-                const logResult = (
-                    toolCallId: string,
-                    name: string,
-                    status: 'success' | 'failed' | 'rejected',
-                    details: Readonly<Record<string, unknown>>,
-                ): void => {
-                    logDebug('Tool call result', {
-                        ...position,
-                        toolCallId,
-                        name,
-                        status,
-                        ...details,
-                    })
-                }
-                // After the inference, and before any tool runs.
-                checkDeadline()
-
-                if (toolCallMessage === undefined) {
-                    return {
-                        final: response,
-                        selected,
-                        usage: combineUsage(perInference.map(reportedUsage)),
-                        metrics: toMetrics(perInference, stopReason ?? 'final_answer'),
-                    }
-                }
-                if (unexpected) {
-                    for (const call of calls) {
-                        logResult(call.id, call.name, 'rejected', {
-                            error: { code: 'unexpected_tool_call' },
-                        })
-                    }
-                    throw new LlmError({
-                        kind: 'incomplete',
-                        retryable: false,
-                        reason: 'UNEXPECTED_TOOL_CALL',
-                        inference: { model: response.model, usage: response.usage },
-                    })
-                }
-
-                let results: LlmToolResult[]
-                if (rejected) {
-                    results = calls.map(rejectedResult)
-                    for (const { toolCallId, name, output } of results) {
-                        logResult(toolCallId, name, 'rejected', output)
-                    }
-                    forcedBy = 'tool_call_limit'
-                } else {
-                    results = await executeToolCalls(
-                        tools,
-                        calls,
-                        ({ toolCallId, name, output }, durationMs) => {
-                            const status = 'error' in output ? 'failed' : 'success'
-                            logResult(toolCallId, name, status, { ...output, durationMs })
                         },
-                        deadline,
-                    )
-                    executedToolCalls += calls.length
-                    perInference[metricsIndex] = {
-                        ...perInference[metricsIndex],
-                        failedToolCalls: results.filter((result) => 'error' in result.output)
-                            .length,
-                    }
-                    checkDeadline()
+                    ]
                 }
-                // Kept exactly as returned, so providerState (thought signatures, call
-                // ids, part order) reaches every later inference.
-                continuation.push(toolCallMessage, { role: 'tool', results })
+                throw error
+            }
+
+            const toolCallMessage = response.toolCallMessage
+            const calls = toolCallMessage === undefined ? [] : getToolCalls(toolCallMessage)
+            // Tools were disabled for this inference, so its tool calls can't be used.
+            const unexpected = calls.length > 0 && toolChoice === 'none'
+            // Recorded before anything else can fail, so its usage is never lost.
+            // executeTools sets the executed and failed calls.
+            perInference = [
+                ...perInference,
+                {
+                    ...inferenceMetrics(toolChoice, selected, response.usage),
+                    outcome:
+                        toolCallMessage === undefined
+                            ? 'final_answer'
+                            : unexpected
+                              ? 'error'
+                              : 'tool_calls',
+                    requestedToolCalls: calls.length,
+                },
+            ]
+            const position = positionOf(perInference)
+            for (const call of calls) {
+                logDebug('Tool call requested', {
+                    ...position,
+                    toolCallId: call.id,
+                    name: call.name,
+                    arguments: call.arguments,
+                })
+            }
+            // After the inference, and before any tool runs.
+            checkDeadline(deadline)
+
+            if (toolCallMessage === undefined) {
+                return { perInference, forcedBy, answer: { final: response, selected } }
+            }
+            if (unexpected) {
+                for (const call of calls) {
+                    logResult(position, call.id, call.name, 'rejected', {
+                        error: { code: 'unexpected_tool_call' },
+                    })
+                }
+                throw new LlmError({
+                    kind: 'incomplete',
+                    retryable: false,
+                    reason: 'UNEXPECTED_TOOL_CALL',
+                    inference: { model: response.model, usage: response.usage },
+                })
+            }
+            // Kept exactly as returned, so providerState (thought signatures, call
+            // ids, part order) reaches every later inference.
+            return {
+                perInference,
+                forcedBy,
+                continuation: [...state.continuation, toolCallMessage],
             }
         } catch (error) {
             logUnsavedUsage(perInference)
             throw error
+        }
+    }
+
+    // Runs the batch of the tool-call message that callLlm just appended, or
+    // rejects all of it, and appends the results.
+    const executeTools = async (
+        state: AgentGraphState,
+        runtime: Runtime<AgentRunContext>,
+    ): Promise<AgentGraphUpdate> => {
+        const deadline = deadlineOf(runtime)
+        let perInference = state.perInference
+        try {
+            const toolCallMessage = state.continuation.at(-1)
+            if (toolCallMessage === undefined || !('parts' in toolCallMessage)) {
+                throw new Error('executeTools needs a tool-call message last in the continuation')
+            }
+            const calls = getToolCalls(toolCallMessage)
+            const position = positionOf(perInference)
+            const appendResults = (results: LlmToolResult[]): AgentGraphState['continuation'] => [
+                ...state.continuation,
+                { role: 'tool', results },
+            ]
+
+            // The current inference has no executed calls yet, so this counts only
+            // earlier rounds. All or nothing: a partly executed batch would be harder
+            // for the model to interpret. Every call still gets a matching result.
+            if (calls.length > limits.maxToolCalls - countExecutedToolCalls(perInference)) {
+                const results = calls.map(rejectedResult)
+                for (const { toolCallId, name, output } of results) {
+                    logResult(position, toolCallId, name, 'rejected', output)
+                }
+                return { forcedBy: 'tool_call_limit', continuation: appendResults(results) }
+            }
+
+            perInference = withLatestMetrics(perInference, { executedToolCalls: calls.length })
+            const results = await executeToolCalls(
+                tools,
+                calls,
+                ({ toolCallId, name, output }, durationMs) => {
+                    const status = 'error' in output ? 'failed' : 'success'
+                    logResult(position, toolCallId, name, status, { ...output, durationMs })
+                },
+                deadline,
+            )
+            perInference = withLatestMetrics(perInference, {
+                failedToolCalls: results.filter((result) => 'error' in result.output).length,
+            })
+            checkDeadline(deadline)
+            return { perInference, continuation: appendResults(results) }
+        } catch (error) {
+            logUnsavedUsage(perInference)
+            throw error
+        }
+    }
+
+    const graph = new StateGraph(agentGraphState, agentRunContextSchema)
+        .addNode('callLlm', callLlm)
+        .addNode('executeTools', executeTools)
+        .addEdge(START, 'callLlm')
+        .addConditionalEdges(
+            'callLlm',
+            (state) => (state.answer === undefined ? 'executeTools' : END),
+            ['executeTools', END],
+        )
+        .addEdge('executeTools', 'callLlm')
+        .compile()
+    // A safety net only: callLlm's limits end every run first. The longest run has
+    // maxInferences callLlm steps and an executeTools step between each two, and
+    // LangGraph counts the input as a step too, so it needs exactly this limit.
+    const recursionLimit = 2 * limits.maxInferences
+
+    const run = async (
+        history: readonly LlmMessage[],
+        userMessage: LlmMessage,
+    ): Promise<AgentResult> => {
+        const { answer, perInference, forcedBy } = await graph.invoke(
+            { history, userMessage, continuation: [], perInference: [] },
+            {
+                // One deadline for the whole run; also passed to every inference and tool.
+                context: { deadline: AbortSignal.timeout(limits.maxDurationMs) },
+                recursionLimit,
+            },
+        )
+        if (answer === undefined) throw new Error('The agent graph ended without an answer')
+        return {
+            ...answer,
+            usage: combineUsage(perInference.map(reportedUsage)),
+            metrics: toMetrics(perInference, forcedBy ?? 'final_answer'),
         }
     }
 
@@ -318,8 +361,19 @@ export const createAgentExecutor = ({
         }
     }
 
+    const logResult = (
+        position: ToolCallPosition,
+        toolCallId: string,
+        name: string,
+        status: 'success' | 'failed' | 'rejected',
+        details: Readonly<Record<string, unknown>>,
+    ): void => {
+        logDebug('Tool call result', { ...position, toolCallId, name, status, ...details })
+    }
+
     // The tokens of a failed run were consumed, but its turn won't be saved, so
-    // they never reach the conversation's totals: they are logged instead.
+    // they never reach the conversation's totals: they are logged instead, once,
+    // by the node that failed.
     const logUnsavedUsage = (perInference: readonly InferenceMetrics[]): void => {
         if (perInference.length === 0) return
         try {
@@ -334,6 +388,37 @@ export const createAgentExecutor = ({
 
     return { run }
 }
+
+// Always set by run(): a missing deadline is a bug, never a run without one.
+const deadlineOf = (runtime: Runtime<AgentRunContext>): AbortSignal => {
+    const deadline = runtime.context?.deadline
+    if (deadline === undefined) throw new Error('The agent graph was invoked without a deadline')
+    return deadline
+}
+
+const checkDeadline = (deadline: AbortSignal): void => {
+    if (deadline.aborted) throw new LlmError({ kind: 'timeout', retryable: true })
+}
+
+const countExecutedToolCalls = (perInference: readonly InferenceMetrics[]): number =>
+    perInference.reduce((total, metrics) => total + metrics.executedToolCalls, 0)
+
+type ToolCallPosition = { readonly inference: number; readonly toolRound: number }
+
+// Every inference before the latest asked for tools too (otherwise the run would
+// have ended), so the tool round has the same number.
+const positionOf = (perInference: readonly InferenceMetrics[]): ToolCallPosition => ({
+    inference: perInference.length,
+    toolRound: perInference.length,
+})
+
+const withLatestMetrics = (
+    perInference: readonly InferenceMetrics[],
+    update: Partial<Pick<InferenceMetrics, 'executedToolCalls' | 'failedToolCalls'>>,
+): InferenceMetrics[] =>
+    perInference.map((metrics, index) =>
+        index === perInference.length - 1 ? { ...metrics, ...update } : metrics,
+    )
 
 const inferenceMetrics = (
     toolChoice: LlmToolChoice,

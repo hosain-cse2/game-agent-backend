@@ -2,7 +2,7 @@
 
 > A learning-first agentic AI backend for intelligent game discovery and personalized gaming assistance.
 
-**Status:** Stage 9 (LangChain) completed; next: Stage 10 (LangGraph) — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP servers | **Language:** TypeScript
+**Status:** Stage 9 (LangChain) completed; Stage 10 (LangGraph) in progress: the agent loop runs as a LangGraph `StateGraph` (10.3.2) — see [Project status](#2-project-status) | **Architecture:** Modular monolith + separate MCP servers | **Language:** TypeScript
 
 ## 1. Project vision
 
@@ -29,11 +29,11 @@ The initial target is a small end-to-end prototype within one week of focused le
 | 7     | Agent Loop                    | Completed                                                 |
 | 8     | Model Context Protocol (MCP)  | Completed                                                 |
 | 9     | LangChain                     | Completed (9.7 deferred to Stage 10)                      |
-| 10    | LangGraph                     | Next                                                      |
+| 10    | LangGraph                     | In progress (10.3.1 and 10.3.2 completed)                 |
 
 **Implemented today:** a React chat UI (separate repository) talks to `POST /api/chat`, which answers multi-turn conversations with Gemini through a provider-independent `LlmProvider`. Conversation history and cumulative token usage are server-owned and kept **in memory**; each request sends only the newest complete turns that fit an estimated input token budget. The model can call a local tool (`calculate`) and the tools of the standalone MCP servers that are configured (`searchGames` with `GAME_MCP_SERVER_PATH`, `getGameReviews` with `GAME_REVIEWS_MCP_SERVER_PATH`) inside a bounded agent loop: up to 5 inferences, 10 executed tool calls and 50 seconds per message. Requests and LLM responses are validated at runtime, and failures map to safe, classified error responses.
 
-**Not implemented yet:** summarization, retries, structured output (removed as unused in Stage 9.3; planned for Stage 13), real game data (the MCP server uses a static sample catalogue), LangGraph (the agent loop is still our own; Stage 10), persistence, memory, RAG, authentication and deployment. The remaining stages are listed in the [roadmap](#10-learning-and-implementation-roadmap).
+**Not implemented yet:** summarization, retries, structured output (removed as unused in Stage 9.3; planned for Stage 13), real game data (the MCP server uses a static sample catalogue), LangGraph checkpointing and streaming, persistence, memory, RAG, authentication and deployment. The remaining stages are listed in the [roadmap](#10-learning-and-implementation-roadmap).
 
 ## 3. Learning objectives and philosophy
 
@@ -81,7 +81,7 @@ flowchart LR
     subgraph AGENT_APP["Agent application: agent/"]
         API["Express app<br/>CORS, 32kb JSON limit"] --> ROUTE["Chat router + controller<br/>Zod request validation"]
         ROUTE --> SVC["ChatService<br/>server-owned history<br/>per-conversation in-flight guard"]
-        SVC -->|"stored history +<br/>user message"| AGT["AgentExecutor<br/>bounded tool loop<br/>limits, deadline, metrics"]
+        SVC -->|"stored history +<br/>user message"| AGT["AgentExecutor<br/>LangGraph StateGraph: callLlm and executeTools<br/>limits, deadline, metrics"]
         AGT <-->|"full history in,<br/>selected context out<br/>(before every inference)"| CTXSEL["selectContext()<br/>token budget, sliding window<br/>pure function"]
         AGT -->|"tool calls"| TOOLS["Tool registry + executor<br/>local: LangChain tool(), Zod-validated by invoke()<br/>external: context checked here"]
         TOOLS -->|"external tools"| MCPC["MCP client<br/>integrations/mcp<br/>one connection per server, discovered at startup"]
@@ -168,7 +168,7 @@ This diagram shows **responsibilities**, not the current implementation and not 
   - **LangChain:** chat models and messages (`ChatGoogle` behind `LlmProvider`), local tool definitions and execution (`tool()`, `tool.invoke()`) and tool binding (`bindTools()`).
   - **Official MCP SDK:** multi-server MCP integration (`connectMcpServers()`). LangChain's MCP adapter was not adopted: see [LangChain MCP adapter evaluation](#mcp-integration).
   - **Our own:** context selection, token estimation (improved in Stage 9.6) and cumulative token accounting. LangChain's token counting and `trimMessages()` were not adopted: see [Context engineering](#context-engineering).
-  - **Deferred:** structured final output to Stage 13; agent orchestration stays our manual `AgentExecutor` until Stage 10, when it moves to LangGraph.
+  - **Deferred:** structured final output to Stage 13; agent orchestration moved from our manual loop to a LangGraph `StateGraph` in Stage 10.3.2 (see [LangGraph orchestration](#langgraph-orchestration-stage-10)).
 - **Functional-first architecture with explicit dependency injection:** factory functions and closures, dependencies passed in manually (no DI framework), one composition root (`index.ts`). Classes only where they add something, such as `LlmError` and `HttpError` for `instanceof` checks.
 - **KISS, YAGNI and SOLID.** New modules are created only when an implementation requires them.
 
@@ -216,7 +216,7 @@ The MCP server owns game-provider integration and tool input/output validation. 
 | CORS                 | `cors` middleware, origin from `CORS_ORIGIN`                                                                              | In use                                                                  |
 | Quality              | ESLint, type-aware linting, Prettier, TypeScript                                                                          | In use                                                                  |
 | Testing              | Node's built-in `node:test`, run through `tsx`                                                                            | In use                                                                  |
-| AI frameworks        | LangChain and LangGraph (TypeScript)                                                                                      | LangChain chat model, messages and tools in use (Stage 9); LangGraph next (Stage 10) |
+| AI frameworks        | LangChain and LangGraph (TypeScript)                                                                                      | LangChain chat model, messages and tools in use (Stage 9); LangGraph `StateGraph` runs the agent loop (Stage 10.3.2) |
 | MCP                  | Official TypeScript MCP SDK v2 (`@modelcontextprotocol/server` and `/client`), stdio transport                            | In use (server and client)                                              |
 | Persistence          | PostgreSQL                                                                                                                | Proposed; finalize when needed                                          |
 | Vector storage       | pgvector                                                                                                                  | Proposed; finalize with RAG                                             |
@@ -269,8 +269,9 @@ game-agent-backend/
 │   │   │   │   ├── chat.types.ts       # Request and response types
 │   │   │   │   └── chat.service.tools.test.ts  # Tool calling through the chat service
 │   │   │   ├── agent/
-│   │   │   │   ├── agent.executor.ts       # createAgentExecutor(): bounded loop, limits, deadline, metrics
-│   │   │   │   └── agent.executor.test.ts
+│   │   │   │   ├── agent.executor.ts       # createAgentExecutor(): LangGraph graph, limits, deadline, metrics
+│   │   │   │   ├── agent.executor.test.ts
+│   │   │   │   └── agent.state.ts          # agentGraphState: LangGraph state of one run
 │   │   │   └── tools/
 │   │   │       ├── tool.registry.ts        # createToolRegistry(): local (LangChain tool()) and external (JSON Schema) tools
 │   │   │       ├── tool.executor.ts        # executeToolCalls(): check context, run, controlled results
@@ -415,7 +416,7 @@ Checking whether the context contains the call's numbers was considered and reje
 
 ### Agent loop
 
-Added in Stage 7. `AgentExecutor` (`features/agent/agent.executor.ts`) handles one user message: it calls the model, executes the requested tools, feeds the results back and repeats until the model answers or a limit forces an answer. It knows nothing about HTTP or conversation storage: `ChatService` passes it the stored history and the user message, and keeps the in-flight guard, persistence and cumulative usage. All execution state (tool calls, results, counters, metrics) lives inside one `run()` and is discarded afterwards.
+Added in Stage 7. `AgentExecutor` (`features/agent/agent.executor.ts`) handles one user message: it calls the model, executes the requested tools, feeds the results back and repeats until the model answers or a limit forces an answer. It knows nothing about HTTP or conversation storage: `ChatService` passes it the stored history and the user message, and keeps the in-flight guard, persistence and cumulative usage. All execution state (tool calls, results, metrics) lives in the graph state of one `run()` and is discarded afterwards. Since Stage 10.3.2 the loop is a LangGraph graph with the same behaviour (see [LangGraph orchestration](#langgraph-orchestration-stage-10)).
 
 **Limits** (`DEFAULT_AGENT_LIMITS`, validated when the app is built):
 
@@ -459,7 +460,7 @@ Added in Stage 7. `AgentExecutor` (`features/agent/agent.executor.ts`) handles o
 
 - The final answer can contradict the tool results; nothing checks it.
 - Tools can't be cancelled, and a run that passes the deadline loses its answer.
-- Token estimates for tool messages run high, so `context_limit` can occur earlier than strictly necessary.
+- Token estimates for tool messages run about 1.4 times high (Stage 9.6), so `context_limit` can occur earlier than strictly necessary.
 - Not included: retries or fallbacks, detection of repeated tool calls, context summarization and persistent agent state.
 
 **Live validation (2026-12-21, `gemini-3.5-flash-lite`).** One user turn asked for the total price of 7 games at €39.99 and then a 15% discount on that total, in two dependent calculations. The run used 3 inferences and 2 tool rounds, and both tool calls succeeded:
@@ -473,6 +474,171 @@ Added in Stage 7. `AgentExecutor` (`features/agent/agent.executor.ts`) handles o
 The second call used the first call's result. The final answer, checked manually in the chat, was correct. The turn and the new conversation's cumulative usage were both 1562 / 120 / 1682, the exact sum of the three inferences.
 
 **Automated tests only (fake LLM, not validated live):** the inference and tool-call limits, oversized batch rejection, the 50-second deadline, `context_limit`, recoverable tool errors inside the loop and usage logging of failed runs. One successful live run shows that the loop works with Gemini, not that the model always chooses the right steps.
+
+### LangGraph orchestration (Stage 10)
+
+Since Stage 10.3.2, `AgentExecutor` runs the agent loop described in [Agent loop](#agent-loop) as a LangGraph `StateGraph` (`@langchain/langgraph` 1.8.2). The graph is built directly with the `StateSchema` API, not with LangChain's `createAgent()`. It is compiled once per `createAgentExecutor()`, and each `run()` invokes it with fresh state and its own deadline. The public interface `AgentExecutor.run(history, userMessage): Promise<AgentResult>` is unchanged. So are the behaviour, the errors and the logs: the existing executor tests passed unchanged and remain the regression suite.
+
+**Architecture:**
+
+```mermaid
+flowchart LR
+    SVC["ChatService<br/>stored history, in-flight guard,<br/>saving, cumulative usage"] -->|"run(history, userMessage)"| RUN
+
+    subgraph EXECUTOR["AgentExecutor: features/agent"]
+        RUN["run()<br/>fresh state and deadline<br/>builds AgentResult"] -->|"invoke()"| LLMN
+        subgraph GRAPH["Compiled StateGraph, one per executor"]
+            LLMN["callLlm node"] -->|"tool calls requested"| TOOLN["executeTools node"]
+            TOOLN -->|"results appended"| LLMN
+        end
+    end
+
+    LLMN -->|"before every inference"| CTX["selectContext()<br/>token estimator"]
+    LLMN -->|"LlmRequest with the deadline"| PORT["LlmProvider<br/>GeminiProvider on LangChain ChatGoogle"]
+    TOOLN -->|"calls with the deadline"| TEX["executeToolCalls()<br/>tool registry"]
+    TEX --> LOCAL["calculate<br/>LangChain tool()"]
+    TEX --> MCPC["MCP client<br/>official MCP SDK"]
+    MCPC -->|"stdio"| MCPS["game-mcp-server"]
+    MCPC -->|"stdio"| MCPR["game-reviews-mcp-server"]
+```
+
+**Graph** (`createAgentExecutor()` in `agent.executor.ts`):
+
+```ts
+const graph = new StateGraph(agentGraphState, agentRunContextSchema)
+    .addNode('callLlm', callLlm)
+    .addNode('executeTools', executeTools)
+    .addEdge(START, 'callLlm')
+    .addConditionalEdges(
+        'callLlm',
+        (state) => (state.answer === undefined ? 'executeTools' : END),
+        ['executeTools', END],
+    )
+    .addEdge('executeTools', 'callLlm')
+    .compile()
+```
+
+**Execution of one run:**
+
+```mermaid
+flowchart TB
+    GSTART(["START<br/>history, userMessage,<br/>empty continuation and metrics"]) --> L1
+
+    subgraph CALL_LLM["callLlm node"]
+        direction TB
+        L1["Check the deadline"] --> L2["Choose the tool choice<br/>none: last permitted inference,<br/>tool-call allowance used up or batch rejected<br/>otherwise auto"]
+        L2 --> L3["selectContext()<br/>history, user message, continuation"]
+        L3 --> L4{"Fits the budget?"}
+        L4 -->|"yes"| L5["LlmProvider.generate()<br/>with the deadline signal"]
+        L5 --> L6["Record the inference metrics<br/>estimated and reported tokens"]
+        L6 --> L7["Check the deadline"]
+        L7 --> L8{"Response"}
+        L8 -->|"text"| L9["Set answer:<br/>final response and selected context"]
+        L8 -->|"tool calls"| L10["Append the original<br/>tool-call message to the continuation"]
+    end
+
+    L4 -->|"no: 400 before any tool call,<br/>context_limit after"| FAIL
+    L8 -->|"tool calls despite tool choice none"| FAIL
+    L9 --> ROUTE{"answer set?"}
+    L10 --> ROUTE
+    ROUTE -->|"yes"| GEND(["END<br/>run() builds AgentResult"])
+    ROUTE -->|"no"| T1
+
+    subgraph EXECUTE_TOOLS["executeTools node"]
+        direction TB
+        T1["getToolCalls() of the last<br/>continuation message"] --> T2{"Within the remaining<br/>tool-call allowance?"}
+        T2 -->|"no"| T3["Reject the whole batch<br/>tool_call_limit result per call<br/>forcedBy = tool_call_limit"]
+        T2 -->|"yes"| T4["executeToolCalls()<br/>local or MCP, in order,<br/>with the deadline"]
+        T4 --> T5["Record executed and failed calls"]
+        T5 --> T6["Check the deadline"]
+        T3 --> T7["Append the tool-result message"]
+        T6 --> T7
+    end
+
+    T7 --> L1
+    FAIL["Run fails with the original error<br/>the failing node logs the unsaved usage once"]
+```
+
+**Interactions for one chat request:**
+
+```mermaid
+sequenceDiagram
+    participant CS as ChatService
+    participant AE as AgentExecutor
+    participant LG as LangGraph graph
+    participant CX as selectContext()
+    participant LP as LlmProvider
+    participant TE as Tool executor
+    participant MCP as MCP servers
+
+    CS->>AE: run(history, userMessage)
+    AE->>LG: invoke(fresh state, context with the deadline, recursionLimit)
+    loop callLlm, then executeTools while the model requests tools
+        Note over LG: callLlm node
+        LG->>CX: select context (history, user message, continuation)
+        CX-->>LG: selected messages, or does not fit
+        LG->>LP: generate(selected messages, tools, tool choice, deadline)
+        LP-->>LG: LlmResponse (text or tool-call message, usage)
+        alt Tool calls requested
+            Note over LG: executeTools node
+            LG->>TE: executeToolCalls(calls, deadline), or reject the batch
+            opt MCP tool
+                TE->>MCP: callTool over stdio, with the deadline
+                MCP-->>TE: tool result
+            end
+            TE-->>LG: results in call order
+        else Final answer
+            LG-->>AE: final state (answer, perInference, forcedBy)
+        end
+    end
+    AE-->>CS: AgentResult (final, selected, usage, metrics)
+    Note over CS,LG: On failure the node logs the unsaved usage once, and the original error reaches ChatService
+```
+
+**Nodes:**
+
+| Node           | Responsibilities                                                                                                                                                                                                                                  |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `callLlm`      | Deadline checks before and after the inference. Remaining allowances and tool choice. `selectContext()` before every inference. The `400` or `context_limit` error. `LlmProvider.generate()`. Inference metrics. Rejection of tool calls made despite tool choice `none`. Appends the tool-call message, or sets the answer. |
+| `executeTools` | Pending calls from `getToolCalls()` of the last continuation message. Allowance check: all or nothing. `executeToolCalls()` through the registry (local and MCP), in order, with the deadline. Executed and failed counts. `forcedBy` after a rejected batch. Appends the result message. |
+
+**Graph state** (`agentGraphState` in `agent.state.ts`, request-scoped, plain replacement, no reducers):
+
+| Field          | Type                                     | Purpose                                                                                                   |
+| -------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `history`      | `readonly LlmMessage[]`                  | The stored conversation; never modified                                                                   |
+| `userMessage`  | `LlmMessage`                             | The current user message                                                                                  |
+| `continuation` | `readonly LlmInferenceMessage[]`         | This run's tool-call messages (exactly as the provider returned them) and result messages, in order       |
+| `perInference` | `readonly InferenceMetrics[]`            | One entry per inference; the inference count, executed calls and usage are derived from it               |
+| `forcedBy`     | stop reason, optional                    | Why the next or latest inference must answer; the final stop reason is `forcedBy ?? 'final_answer'`       |
+| `answer`       | `{ final, selected }`, optional          | The final response and its selected context, set together; routing ends the graph once it is set          |
+
+- **No redundant state.** The pending tool calls are `getToolCalls()` of the last continuation message. The inference and executed-call counts are derived from `perInference`. The remaining allowance counts only completed rounds, because the current inference has no executed calls when `executeTools` checks it.
+- **`final` and `selected` became one field, `answer`.** They can't drift apart, and `AgentResult` is unchanged.
+- **Message identity and `providerState`.** LangGraph replaces each input and node update with the parse result of its field schema. A `z.object()` schema would therefore copy every message and drop unknown keys, including `providerState` (Gemini's thought signatures). So every field uses `z.custom<T>()`, which only types the value and passes it through by reference. The existing executor test checks that later inferences receive the provider's tool-call objects themselves.
+
+**Limits and guarantees:**
+
+| Guarantee                                   | Where                                                                                                                     |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| 5 inferences, the last one with `none`      | `callLlm` (`perInference.length`)                                                                                         |
+| 10 executed tool calls                      | `executeTools` rejects an oversized batch; `callLlm` switches to `none` once the allowance is used up                      |
+| 50 s per run                                | One `AbortSignal.timeout()` per run in LangGraph's runtime `context`, checked by both nodes and passed to every inference and tool |
+| Stop-reason precedence                      | `inference_limit`, then `tool_call_limit` from the executed calls, then a rejected batch, as before                       |
+| `recursionLimit`                            | `2 × maxInferences` (10). This is a safety net only: the longest run has 2n − 1 node steps, and LangGraph also counts the input step, so it needs exactly 2n. Tested with `maxInferences` 1 and 5. |
+| Per-conversation concurrency (`409`)        | `ChatService`, unchanged. Concurrent runs of one compiled graph are isolated (tested).                                   |
+
+**Failure handling.** A node that throws makes `invoke()` reject with the same error object, so `HttpError` and `LlmError` reach the error handler unchanged. A failed node's update is lost, so each node logs the unsaved turn's usage itself, once, in its own `catch`: its input `perInference` plus its own inference's metrics. That includes the usage carried on `LlmError.inference`. `run()` doesn't log, so nothing is logged twice. The only error the graph runtime raises itself, `GraphRecursionError`, can't occur, because the business limits end every run first. The deadline is deliberately not passed as `invoke({ signal })`: LangGraph would wrap it in a new signal and reject with a generic `TimeoutError` instead of our `504` timeout.
+
+**What LangGraph replaced, and what we kept:**
+
+| Replaced by LangGraph                                          | Kept (our own code)                                                                                                       |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| The manual `for (;;)` loop and its mutable run variables      | Limits, tool choice and stop reasons; context selection and token estimation; batch rejection                              |
+| Control flow: two nodes, a conditional edge and the loop edge  | `LlmProvider` and the Gemini provider; the tool registry and `executeToolCalls()`; the MCP client                          |
+| Per-run state handling: fresh, immutable state per `invoke()` | Metrics, `combineUsage()`, unsaved-usage logging, debug logs, error types and `AgentResult`                                |
+
+Not used: checkpointing, persistence, streaming, the prebuilt `ToolNode`, `createAgent()`, `MessagesValue` and LangChain's MCP adapters. LangGraph is now a dependency, so the adapter's required LangGraph peer no longer counts against it. Its other limitations from Stage 9.5.5 still apply, so the client stays on the official MCP SDK.
 
 ### MCP server
 
@@ -775,7 +941,7 @@ Stages 8–15 were reordered and renumbered after Stage 7 and again in Stage 8. 
 | ----- | ---------------------------- | ----------- |
 | 8     | Model Context Protocol (MCP) | Completed   |
 | 9     | LangChain                    | Completed   |
-| 10    | LangGraph                    | Next        |
+| 10    | LangGraph                    | In progress |
 
 LangChain and LangGraph come after the fundamentals were implemented manually, to reduce custom implementation complexity.
 
@@ -805,6 +971,7 @@ LangChain and LangGraph come after the fundamentals were implemented manually, t
   - Minimum deliverable: the agent loop on LangGraph, compared with the manual `AgentExecutor` (limits, deadline, token accounting).
   - Also covers the agent orchestration and middleware concepts deferred from Stage 9.7. LangChain's MCP adapter can be reconsidered here (it requires LangGraph), if a newer version addresses the limitations found in Stage 9.5.5.
   - Optional: compare with Spring AI and enterprise agent platforms.
+  - Progress: 10.3.1 (LangGraph foundation: `@langchain/langgraph` 1.8.2, the graph state, offline compatibility checks) completed; 10.3.2 (the agent loop as a two-node `StateGraph` behind the unchanged `AgentExecutor`; the manual loop removed) completed; next 10.4 (live validation). See [LangGraph orchestration](#langgraph-orchestration-stage-10).
 
 ### Phase V — Memory, Knowledge and Agent Architecture
 
